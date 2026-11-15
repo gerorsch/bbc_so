@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 FILE = "file"
 DIR = "dir"
 
+FLAG_ENCRYPTED = 0x01  # conteúdo cifrado (Etapa 3)
+
 
 @dataclass
 class Inode:
@@ -19,9 +21,9 @@ class Inode:
     alloc: dict = field(default_factory=dict)
     created: float = field(default_factory=time.time)
     modified: float = field(default_factory=time.time)
-    # Campos reservados para a Etapa 3 (segurança): flags, permissões e dono.
+    # Segurança (Etapa 3): flags, permissões rwx (proprietário/grupo/outros) e dono.
     flags: int = 0
-    mode: int = 0
+    mode: int | None = None  # None = padrão (755 para diretórios, 644 para arquivos)
     uid: int = 0
     gid: int = 0
     # Campos reconstruídos a partir dos blocos de diretório (não ficam no i-node em disco):
@@ -30,12 +32,16 @@ class Inode:
     children: dict[str, int] = field(default_factory=dict)
 
     def __post_init__(self):
-        if not self.mode:
+        if self.mode is None:
             self.mode = 0o755 if self.type == DIR else 0o644
 
     @property
     def is_dir(self) -> bool:
         return self.type == DIR
+
+    @property
+    def encrypted(self) -> bool:
+        return bool(self.flags & FLAG_ENCRYPTED)
 
     def touch(self) -> None:
         self.modified = time.time()

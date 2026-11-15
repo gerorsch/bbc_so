@@ -22,7 +22,8 @@ STRATEGIES = ("contiguous", "fat", "indexed")
 
 
 def make_kernel(block_size: int, blocks: int, strategy: str, **hw) -> Kernel:
-    return Kernel.create(HardwareConfig(block_size=block_size, blocks=blocks, **hw), strategy)
+    """Máquina sem o sistema base (contas/logs), para testar só o sistema de arquivos."""
+    return Kernel.create(HardwareConfig(block_size=block_size, blocks=blocks, **hw), strategy, install=False)
 
 
 def make_fs(block_size: int, blocks: int, strategy: str, **hw) -> FileSystem:
@@ -187,7 +188,7 @@ class TestIndexedCrud(CrudMixin, unittest.TestCase):
     STRATEGY = "indexed"
 
 
-def holes_scenario(strategy: str, blocks: int = 16) -> FileSystem:
+def holes_scenario(strategy: str, blocks: int = 17) -> FileSystem:
     """Disco com blocos de 4 KB e dois buracos de 3 blocos (b.txt e d.txt removidos)."""
     fs = make_fs(4 * KB, blocks, strategy)
     fs.mkdir("/docs")
@@ -242,7 +243,7 @@ class TestStrategies(unittest.TestCase):
         self.assertEqual(fs.read("/a"), b"a" * KB + b"A" * KB)
 
     def test_fat_uses_scattered_blocks(self):
-        fs = holes_scenario("fat", blocks=17)  # a tabela FAT ocupa 1 bloco a mais
+        fs = holes_scenario("fat", blocks=18)  # a tabela FAT ocupa 1 bloco a mais
         self.assertEqual(analyze(fs).external_frag_bytes, 0)
         f = fs.create("/docs/grande.bin", b"g" * 20 * KB)
         chain = fs.allocator.data_blocks(f)
@@ -252,7 +253,7 @@ class TestStrategies(unittest.TestCase):
             self.assertEqual(fs.allocator.fat[a], b)
 
     def test_indexed_uses_scattered_blocks_and_index_on_disk(self):
-        fs = holes_scenario("indexed", blocks=24)  # cada arquivo paga 1 bloco de índice
+        fs = holes_scenario("indexed", blocks=25)  # cada arquivo paga 1 bloco de índice
         f = fs.create("/docs/grande.bin", b"g" * 16 * KB)
         self.assertGreater(analyze(fs).objects[-1].segments, 1)
         index_block = f.alloc["index"]
@@ -261,10 +262,10 @@ class TestStrategies(unittest.TestCase):
         self.assertEqual(fs.read("/docs/grande.bin"), b"g" * 16 * KB)
 
     def test_indexed_max_file_size(self):
-        fs = make_fs(128, 64, "indexed")  # bloco de 128 B -> 31 ponteiros
+        fs = make_fs(512, 160, "indexed")  # bloco de 512 B -> 127 ponteiros
         with self.assertRaisesRegex(NoSpaceError, "bloco de índice"):
-            fs.create("/f", b"x" * 32 * 128)
-        fs.create("/f", b"x" * 31 * 128)
+            fs.create("/f", b"x" * 128 * 512)
+        fs.create("/f", b"x" * 127 * 512)
 
 
 if __name__ == "__main__":

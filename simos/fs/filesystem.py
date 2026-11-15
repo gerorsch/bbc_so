@@ -27,6 +27,7 @@ from .errors import (
     NotFoundError,
 )
 from .inode import DIR, FILE, Inode
+from .integrity import ChecksummedDevice, decode_registry, encode_registry
 from .layout import (
     Layout,
     decode_bitmap,
@@ -45,10 +46,11 @@ MAX_NAME_BYTES = 28
 
 
 class FileSystem:
-    def __init__(self, dev, layout: Layout):
-        self.dev = dev
+    def __init__(self, volume, layout: Layout):
+        self.volume = volume  # volume "cru" (Etapa 2)
+        self.dev = ChecksummedDevice(volume, layout)  # todo acesso do FS passa pelo registro de integridade
         self.layout = layout
-        self.allocator: Allocator = make_allocator(layout.strategy, dev, reserved=layout.data_start)
+        self.allocator: Allocator = make_allocator(layout.strategy, self.dev, reserved=layout.data_start)
         self.inodes: dict[int, Inode] = {}
         self._meta_cache: dict[int, bytes] = {}  # último conteúdo gravado de cada bloco de metadados
         self._tx_depth = 0
@@ -63,24 +65,33 @@ class FileSystem:
 
     # ================================================================ mkfs / mount
     @classmethod
-    def mkfs(cls, dev, strategy: str, inode_count: int | None = None) -> "FileSystem":
+    def mkfs(cls, volume, strategy: str, inode_count: int | None = None) -> "FileSystem":
         """Cria um sistema de arquivos vazio no volume (como o mkfs)."""
-        layout = Layout.compute(dev.block_size, dev.num_blocks, strategy_key(strategy), inode_count)
-        fs = cls(dev, layout)
+        layout = Layout.compute(volume.block_size, volume.num_blocks, strategy_key(strategy), inode_count)
+        fs = cls(volume, layout)
         with fs.transaction():
             root = fs._new_inode(DIR)
             assert root.id == ROOT_ID
         return fs
 
     @classmethod
-    def mount(cls, dev) -> "FileSystem":
+    def mount(cls, volume) -> "FileSystem":
         """Lê os metadados do volume e reconstrói os caches em memória."""
-        raw = dev.read_block(0, tag="superbloco")
-        layout = Layout.decode_superblock(raw)
-        if layout.block_size != dev.block_size or layout.num_blocks != dev.num_blocks:
+        raw = volume.read_block(0, tag="superbloco")
+        layout = Layout.decode_superblock(raw)  # confere o checksum do superbloco
+        if layout.block_size != volume.block_size or layout.num_blocks != volume.num_blocks:
             raise CorruptImageError("superbloco incompatível com a geometria do volume")
-        fs = cls(dev, layout)
+        fs = cls(volume, layout)
         fs._meta_cache[0] = raw
+
+        # A tabela de integridade vem primeiro: as demais leituras são conferidas com ela.
+        integrity = []
+        for b in range(layout.integrity_start, layout.data_start):
+            data = volume.read_block(b, tag="tabela de integridade")
+            fs._meta_cache[b] = data
+            integrity.append(data)
+        fs.dev.hashes = decode_registry(integrity, layout)
+        dev = fs.dev
 
         def read_region(start: int, count: int, tag: str) -> bytes:
             chunks = []
@@ -129,7 +140,7 @@ class FileSystem:
 
     # ================================================================ metadados em disco
     def _encode_metadata(self) -> dict[int, bytes]:
-        """Imagem atual de cada bloco da área de metadados."""
+        """Imagem atual do superbloco, bitmap, FAT e tabela de i-nodes."""
         L, bs = self.layout, self.block_size
         blocks = {0: L.encode_superblock().ljust(bs, b"\0")}
 
@@ -154,14 +165,22 @@ class FileSystem:
             ipb = L.inodes_per_block
             first = (b - L.itable_start) * ipb
             return f"tabela de i-nodes ({first}-{first + ipb - 1})"
-        return {"superbloco": "superbloco", "bitmap": "bitmap de blocos livres", "fat": "tabela FAT"}[region]
+        return {"superbloco": "superbloco", "bitmap": "bitmap de blocos livres", "fat": "tabela FAT",
+                "integridade": "tabela de integridade (SHA-256 dos blocos)"}[region]
 
     def _flush_metadata(self) -> None:
-        """Grava apenas os blocos de metadados que mudaram desde a última gravação."""
-        for b, data in self._encode_metadata().items():
-            if self._meta_cache.get(b) != data:
-                self.dev.write_block(b, data, tag=self._metadata_tag(b))
-                self._meta_cache[b] = data
+        """Grava apenas os blocos de metadados que mudaram desde a última gravação.
+
+        A tabela de integridade vai por último, pois inclui os hashes dos demais metadados.
+        """
+        def write_changed(blocks: dict[int, bytes]) -> None:
+            for b, data in blocks.items():
+                if self._meta_cache.get(b) != data:
+                    self.dev.write_block(b, data, tag=self._metadata_tag(b))
+                    self._meta_cache[b] = data
+
+        write_changed(self._encode_metadata())
+        write_changed(encode_registry(self.dev.hashes, self.layout))
 
     # ================================================================ transações
     @contextmanager
@@ -286,11 +305,11 @@ class FileSystem:
     def _sync_dir(self, d: Inode) -> None:
         self._write_content(d, self._encode_dir(d.children))
 
-    def _new_inode(self, kind: str) -> Inode:
+    def _new_inode(self, kind: str, uid: int = 0, gid: int = 0, mode: int | None = None) -> Inode:
         free_id = next((i for i in range(self.layout.inode_count) if i not in self.inodes), None)
         if free_id is None:
             raise NoSpaceError(f"tabela de i-nodes cheia ({self.layout.inode_count} i-nodes)")
-        inode = Inode(id=free_id, type=kind)
+        inode = Inode(id=free_id, type=kind, uid=uid, gid=gid, mode=mode)
         self.allocator.init_inode(inode)
         self.inodes[inode.id] = inode
         return inode
@@ -310,7 +329,8 @@ class FileSystem:
         del self.inodes[inode.id]
 
     # ================================================================ CRUD
-    def mkdir(self, path: str, cwd: int = ROOT_ID, parents: bool = False) -> Inode:
+    def mkdir(self, path: str, cwd: int = ROOT_ID, parents: bool = False,
+              uid: int = 0, gid: int = 0, mode: int | None = None) -> Inode:
         with self.transaction():
             if parents:
                 node = self.root if path.startswith("/") else self.inodes[cwd]
@@ -323,7 +343,7 @@ class FileSystem:
                             raise NotADirError(f"'{self.path_of(node)}' existe e não é um diretório")
                     else:
                         self._check_name(part)
-                        child = self._new_inode(DIR)
+                        child = self._new_inode(DIR, uid, gid, mode)
                         self._link(node, part, child)
                         node = child
                 return node
@@ -331,17 +351,19 @@ class FileSystem:
             self._check_name(name)
             if name in parent.children:
                 raise AlreadyExistsError(f"'{path}' já existe")
-            d = self._new_inode(DIR)
+            d = self._new_inode(DIR, uid, gid, mode)
             self._link(parent, name, d)
             return d
 
-    def create(self, path: str, data: bytes = b"", cwd: int = ROOT_ID) -> Inode:
+    def create(self, path: str, data: bytes = b"", cwd: int = ROOT_ID,
+               uid: int = 0, gid: int = 0, mode: int | None = None, flags: int = 0) -> Inode:
         with self.transaction():
             parent, name = self._split(path, cwd)
             self._check_name(name)
             if name in parent.children:
                 raise AlreadyExistsError(f"'{path}' já existe")
-            f = self._new_inode(FILE)
+            f = self._new_inode(FILE, uid, gid, mode)
+            f.flags = flags
             full_path = self.path_of(parent).rstrip("/") + "/" + name
             self._write_content(f, data, label=full_path)
             self._link(parent, name, f)
@@ -369,6 +391,21 @@ class FileSystem:
             f = self._file(path, cwd)
             self._write_content(f, data)
             return f
+
+    def set_attr(self, path: str, cwd: int = ROOT_ID, mode: int | None = None, uid: int | None = None,
+                 gid: int | None = None, flags: int | None = None) -> Inode:
+        """Altera permissões, dono, grupo ou flags (grava a tabela de i-nodes)."""
+        with self.transaction():
+            node = self.resolve(path, cwd)
+            if mode is not None:
+                node.mode = mode & 0o7777
+            if uid is not None:
+                node.uid = uid
+            if gid is not None:
+                node.gid = gid
+            if flags is not None:
+                node.flags = flags
+            return node
 
     def append(self, path: str, data: bytes, cwd: int = ROOT_ID) -> Inode:
         with self.transaction():

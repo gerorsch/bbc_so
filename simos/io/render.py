@@ -197,7 +197,7 @@ def _owner_styles(kernel) -> dict[int, tuple[str, str]]:
         return styles
     report = analyze(kernel.fs)
     regions = {"superbloco": "superbloco", "bitmap": "bitmap de blocos livres",
-               "fat": "tabela FAT", "inodes": "tabela de i-nodes"}
+               "fat": "tabela FAT", "inodes": "tabela de i-nodes", "integridade": "tabela de integridade"}
     for info in report.blocks:
         if info.role == META:
             styles[info.index] = ("bold #abb2bf on #2c313a", regions[info.region])

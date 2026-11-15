@@ -1,0 +1,40 @@
+# Etapa 3 — Usuários, modos de execução (usuário × kernel) e controle de acesso (ACL rwx)
+format --alloc indexed --block-size 4KB --blocks 64 --raid none --disk-type hdd -y
+io_trace off
+
+# Como root (MODO_KERNEL): grupos, usuários e um arquivo de sistema protegido
+groupadd devs
+useradd carlos --group devs --password "carlos123"
+useradd ana --group devs --groups admin --password "ana123"
+users
+mkdir /sistema
+create /sistema/config.sys --content "porta=8080; modo=producao"
+chown root:admin /sistema/config.sys
+chmod 750 /sistema/config.sys
+ls -l /sistema
+# As senhas ficam só como hash PBKDF2-SHA256 com salt, em um arquivo que só o root lê
+read_file /etc/shadow
+
+# Exemplo 3.1: carlos entra em MODO_USUARIO e tenta ler o arquivo de sistema
+login --user carlos --password "carlos123"
+read_file /sistema/config.sys
+# Operações críticas exigem MODO_KERNEL; carlos também não está no grupo admin (sudo)
+useradd intruso --password "x"
+read_file /etc/shadow
+sudo --password "carlos123" read_file /etc/shadow
+# Na própria home carlos tem controle total
+create notas.txt --content "anotações do carlos"
+chmod 600 notas.txt
+ls -l
+access_matrix /sistema
+
+# ana pertence ao grupo admin: lê config.sys pela permissão do grupo e pode usar sudo
+login --user ana --password "ana123"
+read_file /sistema/config.sys
+sec_trace on
+read_file /home/carlos/notas.txt
+sec_trace off
+sudo --password "ana123" read_file /etc/shadow
+# Senha errada também fica registrada
+login --user carlos --password "errada"
+audit_log --tail 12

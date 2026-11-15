@@ -13,6 +13,7 @@ from .diagnostics import DIRDATA, FREE, INDEX, META, DiskReport
 from .filesystem import DIRENT, FileSystem
 from .inode import Inode
 from .units import compress_runs, fmt_size, plural
+from ..security.acl import mode_string
 
 SYMBOLS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 FILE_COLORS = [
@@ -24,7 +25,8 @@ META_STYLE = "bold #abb2bf on #2c313a"
 
 
 # ===================================================================== árvore
-def render_tree(fs: FileSystem, start: Inode) -> Group:
+def render_tree(fs: FileSystem, start: Inode, visible=None) -> Group:
+    """Árvore no formato do Exemplo 1.1. `visible(dir)` decide se o usuário pode listar o diretório."""
     lines = [Text("[ÁRVORE DO SISTEMA DE ARQUIVOS]", style="bold"), Text(fs.path_of(start), style="bold blue")]
 
     def visit(d: Inode, prefix: str) -> None:
@@ -39,8 +41,15 @@ def render_tree(fs: FileSystem, start: Inode) -> Group:
                 line.append(child.name, style="green")
                 line.append(f" ({fmt_size(child.size)})")
                 line.append(" [ARQ]", style="dim")
+                if child.encrypted:
+                    line.append(" [CIFRADO]", style="yellow")
             lines.append(line)
             if child.is_dir:
+                if visible is not None and not visible(child):
+                    if child.children:
+                        lines.append(Text(prefix + ("    " if last else "│   ") + "└── [sem permissão de leitura]",
+                                          style="red"))
+                    continue
                 visit(child, prefix + ("    " if last else "│   "))
 
     visit(start, "")
@@ -48,7 +57,7 @@ def render_tree(fs: FileSystem, start: Inode) -> Group:
 
 
 # ===================================================================== ls
-def render_ls(fs: FileSystem, nodes: list[Inode], long: bool):
+def render_ls(fs: FileSystem, nodes: list[Inode], long: bool, accounts=None):
     if not long:
         items = [
             Text(n.name + "/", style="bold blue") if n.is_dir else Text(n.name, style="green")
@@ -56,18 +65,25 @@ def render_ls(fs: FileSystem, nodes: list[Inode], long: bool):
         ]
         return Columns(items, padding=(0, 3)) if items else Text("(vazio)", style="dim")
     table = Table(box=box.SIMPLE_HEAD, pad_edge=False, show_edge=False)
-    for col, justify in (("tipo", "left"), ("i-node", "right"), ("tamanho", "right"),
-                         ("blocos", "right"), ("modificado", "left"), ("nome", "left")):
+    for col, justify in (("permissões", "left"), ("dono", "left"), ("grupo", "left"), ("i-node", "right"),
+                         ("tamanho", "right"), ("blocos", "right"), ("modificado", "left"), ("nome", "left")):
         table.add_column(col, justify=justify)
+    owner = (lambda uid: accounts.user_name(uid)) if accounts else str
+    group = (lambda gid: accounts.group_name(gid)) if accounts else str
     for n in nodes:
         meta, data = fs.blocks_of(n)
+        name = Text(n.name + "/", style="bold blue") if n.is_dir else Text(n.name, style="green")
+        if n.encrypted:
+            name.append(" [CIFRADO]", style="yellow")
         table.add_row(
-            "DIR" if n.is_dir else "ARQ",
+            mode_string(n.mode, n.is_dir),
+            owner(n.uid),
+            group(n.gid),
             str(n.id),
             fmt_size(n.size),
             str(len(meta) + len(data)),
             datetime.fromtimestamp(n.modified).strftime("%d/%m %H:%M:%S"),
-            Text(n.name + "/", style="bold blue") if n.is_dir else Text(n.name, style="green"),
+            name,
         )
     return table
 
@@ -89,7 +105,7 @@ def _alloc_description(fs: FileSystem, inode: Inode) -> str:
     return "?"
 
 
-def render_stat(fs: FileSystem, inode: Inode) -> Table:
+def render_stat(fs: FileSystem, inode: Inode, accounts=None) -> Table:
     bs = fs.block_size
     meta, data = fs.blocks_of(inode)
     allocated = len(data) * bs
@@ -100,6 +116,12 @@ def render_stat(fs: FileSystem, inode: Inode) -> Table:
     kind = "diretório" if inode.is_dir else "arquivo"
     t.add_row("Tipo", f"{kind}  (i-node nº {inode.id})")
     t.add_row("Tamanho", f"{inode.size} bytes ({fmt_size(inode.size)})")
+    owner = accounts.user_name(inode.uid) if accounts else str(inode.uid)
+    group = accounts.group_name(inode.gid) if accounts else str(inode.gid)
+    t.add_row("Permissões", f"{mode_string(inode.mode, inode.is_dir)} ({inode.mode & 0o777:03o})")
+    t.add_row("Dono / grupo", f"{owner} (uid {inode.uid}) / {group} (gid {inode.gid})")
+    if inode.encrypted:
+        t.add_row("Proteção", Text("conteúdo CRIPTOGRAFADO em repouso (cifra SHA-256-CTR + HMAC)", style="yellow"))
     if inode.is_dir:
         t.add_row("Entradas", f"{len(inode.children)} × {DIRENT.size} bytes")
     extra = f" (+ {plural(len(meta), 'bloco')} de índice)" if meta else ""
@@ -311,6 +333,8 @@ def _meta_description(region: str, report: DiskReport) -> tuple[str, str]:
         return "[BITMAP]", "mapa de blocos livres (1 bit por bloco)"
     if region == "fat":
         return "[FAT]", "tabela de encadeamento: próximo bloco de cada bloco (4 bytes por entrada)"
+    if region == "integridade":
+        return "[INTEGRIDADE]", "registro oficial: SHA-256 de cada bloco (conferido em toda leitura e pelo antivírus)"
     return "[TAB_INODES]", (f"tabela de i-nodes: {len(report.objects)}/{report.inode_count} em uso "
                             "(tipo, tamanho, datas e ponteiro de alocação)")
 

@@ -19,7 +19,7 @@ QUEUE = [98, 183, 37, 122, 14, 124, 65, 67]  # fila clássica do livro-texto (Si
 def kernel(strategy="contiguous", **hw) -> Kernel:
     cfg = dict(block_size=4 * KB, blocks=16)
     cfg.update(hw)
-    k = Kernel.create(HardwareConfig(**cfg), strategy)
+    k = Kernel.create(HardwareConfig(**cfg), strategy, install=False)
     k.io.dispatch()  # descarta a E/S da formatação
     return k
 

@@ -54,6 +54,18 @@ class Volume(ABC):
     def discard(self, b: int) -> None:
         pass
 
+    def write_physical(self, disk: int, pblock: int, data: bytes, lblock: int | None, tag: str) -> None:
+        """Grava direto em um disco físico, sem passar pela lógica do volume (ignora espelho/paridade)."""
+        self._write(disk, pblock, data, lblock, tag)
+
+    def alternatives(self, b: int, tag: str = "") -> list[bytes]:
+        """Outras versões do bloco obtidas da redundância (espelho/paridade). Sem redundância: nenhuma."""
+        return []
+
+    def repair_block(self, b: int, data: bytes, tag: str = "") -> None:
+        """Regrava um bloco recuperado, deixando a redundância consistente."""
+        self.write_block(b, data, tag)
+
     def describe(self) -> str:
         return f"1 disco {self.disk_type}"
 
@@ -264,6 +276,36 @@ class RAIDVolume(Volume):
                                    "— bloco gravado sem paridade")
         else:
             raise self._lost(b, "disco do dado e disco de paridade falharam")
+
+    # ---------- auto-correção (usada pela verificação de integridade) ----------
+    def alternatives(self, b: int, tag: str = "") -> list[bytes]:
+        if self.level == "0":
+            return []
+        if self.level == "1":
+            return [self._read(d, b, b, f"auto-correção: cópia do espelho {d + 1}")
+                    for d in range(self.n) if self._ok(d)]
+        disk, stripe = self.locate(b)
+        others = [d for d in range(self.n) if d != disk]
+        if not all(self._ok(d) for d in others):
+            return []
+        parts = [self._read(d, stripe, None, f"auto-correção: reconstrução de {tag or f'L{b}'}") for d in others]
+        return [xor_blocks(parts)]
+
+    def repair_block(self, b: int, data: bytes, tag: str = "") -> None:
+        if self.level in ("0", "1"):
+            self.write_block(b, data, tag)
+            return
+        # Paridade recalculada da faixa inteira: o "dado antigo" no disco é o adulterado,
+        # então o read-modify-write produziria uma paridade errada.
+        data = data.ljust(self.block_size, b"\0")
+        disk, stripe = self.locate(b)
+        p = self.parity_disk(stripe)
+        others = [d for d, lb in self.stripe_members(stripe) if lb is not None and d != disk]
+        parts = [self._read(d, stripe, None, f"recalcular paridade da faixa {stripe}") for d in others]
+        if self._ok(disk):
+            self._write(disk, stripe, data, b, tag)
+        if self._ok(p):
+            self._write(p, stripe, xor_blocks(parts + [data]), None, f"PARIDADE da faixa {stripe} (recalculada)")
 
     def discard(self, b: int) -> None:
         # Com paridade, o bloco ainda participa do XOR da faixa: não dá para descartá-lo.

@@ -1,0 +1,40 @@
+# Etapa 3 — Criptografia em repouso, integridade dos blocos e antivírus simulado
+# RAID 5: a redundância da Etapa 2 permite recuperar blocos adulterados
+format --alloc indexed --block-size 4KB --blocks 64 --raid 5 --disks 3 --disk-type hdd -y
+io_trace off
+useradd carlos --password "carlos123"
+mkdir -p /sistema/logs
+create /sistema/logs/app.log --size 6KB
+create /sistema/logs/acesso.log -e --content "10:00 login root\n10:05 login carlos\n10:07 sudo negado para carlos"
+
+# Exemplo 3.2 (1): o conteúdo é cifrado antes de ir para os blocos físicos
+login --user carlos --password "carlos123"
+create segredo.txt --content "senha do cofre: 4242"
+encrypt_file /home/carlos/segredo.txt --key "MinhaChave123"
+read_file segredo.txt
+read_file segredo.txt --key "chave-errada"
+read_file segredo.txt --key "MinhaChave123"
+login --user root --password "root"
+block_dump --file /home/carlos/segredo.txt
+
+# Ataques simulados: escrita direta no disco, sem passar pelo sistema de arquivos
+# (a) em um disco físico só: a paridade do RAID 5 ainda guarda o conteúdo original
+block_tamper --file /sistema/logs/acesso.log --physical
+read_file /sistema/logs/acesso.log
+# (b) pelo volume: a paridade também é sobrescrita, não há cópia boa
+block_tamper --file /sistema/logs/app.log --part 2
+read_file /sistema/logs/app.log
+# (c) ataque à base de contas em um disco físico, ainda não lido por ninguém
+block_tamper --file /etc/passwd --physical --text "hacker:x:0:0::/root:"
+
+# Arquivos maliciosos: arquivo de teste EICAR e um script com assinatura de worm
+create /home/carlos/eicar.com --content 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*'
+create /home/carlos/instalar.sh -e --content "ls /home/carlos\n@@REPLICAR@@ copiar-para /etc"
+chmod 755 /home/carlos/instalar.sh
+exec /home/carlos/instalar.sh
+
+# Exemplo 3.2 (2): varredura completa
+antivirus_scan /
+# Correção pela redundância e quarentena dos infectados
+antivirus_scan / --repair --quarantine
+ls -l /quarentena

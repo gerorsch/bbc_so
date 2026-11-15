@@ -1,6 +1,6 @@
 # Alocação ENCADEADA (FAT): mesmo cenário da contígua, sem fragmentação externa
-# (17 blocos: a própria tabela FAT ocupa 1 bloco da área de metadados)
-format --alloc fat --block-size 4KB --blocks 17 --raid none --disk-type hdd -y
+# (25 blocos: a própria tabela FAT ocupa 1 bloco a mais da área de metadados)
+format --alloc fat --block-size 4KB --blocks 25 --raid none --disk-type hdd -y
 io_trace off
 mkdir /docs
 create /docs/a.txt --size 8KB

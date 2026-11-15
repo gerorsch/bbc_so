@@ -1,9 +1,12 @@
-"""Shell interativo do SimOS."""
+"""Shell interativo do SimOS (espaço do usuário).
+
+Cada comando roda com as credenciais da sessão: os acessos a arquivos passam pelo
+monitor de referência (ACL) e as operações privilegiadas exigem MODO_KERNEL (root).
+"""
 
 import cmd
 import hashlib
 import io
-import shlex
 import sys
 
 from rich import box
@@ -11,6 +14,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
+from .cli import UsageError, generate_content, parse_args, parse_int, read_secret
 from .fs import render
 from .fs.diagnostics import analyze
 from .fs.errors import FSError
@@ -21,131 +25,87 @@ from .hw.ssd import SSD
 from .io import render as io_render
 from .io.scheduler import ALGORITHMS, normalize, schedule
 from .kernel import HardwareConfig, Kernel
+from .security import render as sec_render
+from .security.acl import R, X, AccessDenied, Credentials, PrivilegeError
+from .security.commands import SecurityCommands
+from .security.crypto import HEADER_SIZE
+from .security.monitor import EncryptedContent
 
 CAT_LIMIT = 2048
 TRACE_MODES = ("off", "resumo", "detalhado")
 
+# Operações críticas: só em MODO_KERNEL (root ou via sudo).
+PRIVILEGED = {
+    "format", "defrag", "compact", "raid_fail", "raid_replace", "raid_check", "raid_test",
+    "useradd", "userdel", "groupadd", "groupdel", "usermod", "chown",
+    "antivirus_scan", "block_dump", "block_tamper",
+}
+# Comandos aceitos sem usuário autenticado.
+NO_LOGIN = {"login", "help", "exit", "quit", "EOF", "clear", "io_simulate"}
+
 HELP = [
+    ("Sessão e usuários (Etapa 3)", [
+        ("login [--user U] [--password P]", "autentica um usuário (senha conferida com o hash em /etc/shadow)"),
+        ("logout | whoami | id [U] | users | groups [U]", "encerra a sessão / identidade, modo e grupos"),
+        ("sudo [--password P] <comando>", "executa um comando em MODO_KERNEL (membros do grupo admin)"),
+        ("passwd [U] [--password NOVA] [--old ATUAL]", "troca a senha (de outro usuário só o root)"),
+        ("useradd <U> [--password P] [--group G] [--groups g1,g2] 🔒", "cadastra usuário e cria /home/U"),
+        ("userdel <U> [--remove-home] | usermod <U> --add-group G | --remove-group G 🔒", "remove / altera grupos"),
+        ("groupadd <G> | groupdel <G> 🔒", "cadastra / remove grupo"),
+    ]),
+    ("Permissões e proteção (Etapa 3)", [
+        ("chmod <modo> <caminho>...", "altera rwx (octal 750 ou simbólico u+x,g-w); só dono ou root"),
+        ("chown <U>[:<G>] <caminho>... 🔒", "altera dono e/ou grupo"),
+        ("access_matrix [dir]", "matriz de acesso: direitos efetivos de cada usuário sobre cada objeto"),
+        ("encrypt_file <arq> --key K | decrypt_file <arq> --key K", "criptografia em repouso do conteúdo"),
+        ("antivirus_scan [caminho] [--repair] [--quarantine] [--all] 🔒",
+         "integridade dos blocos (hash × registro oficial) e assinaturas maliciosas"),
+        ("block_dump <bloco> [--physical] 🔒", "conteúdo bruto de um bloco (hex)"),
+        ("block_tamper <bloco> [--text T] [--physical] 🔒", "ataque simulado: escreve direto no disco"),
+        ("exec <arquivo>", "executa um roteiro guardado no sistema (exige r e x; antivírus em tempo real)"),
+        ("audit_log [--tail N]", "log de auditoria /var/log/seguranca.log (root e grupo admin)"),
+        ("sec_trace [on|off]", "mostra cada verificação de ACL feita pelos comandos"),
+    ]),
     ("Navegação", [
-        ("pwd", "mostra o diretório atual"),
-        ("cd [caminho]", "muda de diretório (sem argumento: vai para /)"),
-        ("ls [-l] [caminho]", "lista um diretório (-l: tipo, i-node, tamanho, blocos)"),
-        ("tree [caminho]", "exibe a árvore de diretórios e arquivos"),
+        ("pwd | cd [caminho]", "diretório atual / muda de diretório (exige x)"),
+        ("ls [-l] [caminho]", "lista um diretório (exige r; -l mostra permissões e dono)"),
+        ("tree [caminho]", "árvore de diretórios e arquivos"),
     ]),
-    ("Criar (C)", [
-        ("mkdir [-p] <dir>...", "cria diretório(s); -p cria os intermediários"),
-        ("create <arq> [--size 10KB]", "cria arquivo com N bytes de conteúdo gerado"),
-        ("create <arq> --content \"txt\"", "cria arquivo com o texto informado"),
+    ("Arquivos (CRUD)", [
+        ("mkdir [-p] <dir>...", "cria diretório(s)"),
+        ("create <arq> [--size 10KB | --content \"txt\"] [--key K]", "cria arquivo (--key: já cifrado)"),
+        ("cat [-a] <arq> [--key K]  |  read_file <arq> [--key K]", "lê o conteúdo (exige r)"),
+        ("stat <caminho>", "i-node, permissões, dono e blocos físicos"),
+        ("write | write_file | append <arq> <texto> | --size N [--key K]", "altera o conteúdo (exige w)"),
+        ("mv <origem> <destino>", "renomeia ou move"),
+        ("rm [-r] <caminho>... | rmdir <dir>...", "remove"),
     ]),
-    ("Ler (R)", [
-        ("cat [-a] <arq>  |  read_file <arq>", f"mostra o conteúdo (até {CAT_LIMIT} bytes; -a mostra tudo)"),
-        ("stat <caminho>", "i-node, tamanho e blocos físicos do objeto"),
+    ("Sistema de arquivos (Etapa 1)", [
+        ("fs_status [--details]", "mapa do disco e relatório de fragmentação"),
+        ("defrag 🔒", "compacta o disco"),
     ]),
-    ("Atualizar (U)", [
-        ("write <arq> <texto> | --size N", "sobrescreve o conteúdo (cresce/encolhe)"),
-        ("write_file <arq> <texto> | --size N", "como write, mas cria o arquivo se não existir"),
-        ("append <arq> <texto> | --size N", "acrescenta ao final do arquivo"),
-        ("mv <origem> <destino>", "renomeia ou move arquivo/diretório"),
-    ]),
-    ("Deletar (D)", [
-        ("rm [-r] <caminho>...", "remove arquivo(s); -r remove diretórios recursivamente"),
-        ("rmdir <dir>...", "remove diretório(s) vazio(s)"),
-    ]),
-    ("Sistema de arquivos", [
-        ("fs_status [--details]", "mapa do disco e relatório de fragmentação (--details: bloco a bloco)"),
-        ("defrag", "compacta o disco (elimina fragmentação externa)"),
-    ]),
-    ("E/S e escalonamento (Etapa 2)", [
+    ("E/S, RAID e SSD (Etapa 2)", [
         ("io_trace [off|resumo|detalhado]", "mostra a fila de E/S gerada por cada comando"),
-        ("io_sched [fcfs|sstf|scan|cscan|look|clook]", "consulta/troca o algoritmo do braço do disco"),
+        ("io_sched [fcfs|sstf|scan|cscan|look|clook]", "consulta/troca (🔒) o algoritmo do braço"),
         ("io_simulate [--alg A | --all] [--head H] [--tracks N] [--dir up|down] t1 t2 ...",
-         "escalona uma fila de trilhas informada (ex.: livro-texto)"),
-        ("disk_status", "discos físicos, estado do RAID, cabeças e estatísticas"),
-    ]),
-    ("RAID", [
-        ("raid_map <arq>", "distribuição dos blocos do arquivo entre os discos e a paridade"),
-        ("raid_test <arq> [--disk N]", "teste de falha: derruba um disco e lê o arquivo por reconstrução"),
-        ("raid_fail <N>", "força a falha do disco N"),
-        ("raid_replace <N>", "substitui o disco N falho e reconstrói seu conteúdo"),
-        ("raid_check", "verifica a paridade de todas as faixas (RAID 4/5)"),
-    ]),
-    ("SSD", [
-        ("ssd_status [N]", "FTL, páginas, coleta de lixo e desgaste (wear leveling) do SSD"),
+         "escalona uma fila de trilhas informada"),
+        ("disk_status | ssd_status [N]", "discos, cabeças, RAID / FTL e desgaste do SSD"),
+        ("raid_map <arq> | raid_test <arq> [--disk N] 🔒", "distribuição no RAID / teste de falha"),
+        ("raid_fail <N> 🔒 | raid_replace <N> 🔒 | raid_check 🔒", "falha, reconstrução e verificação de paridade"),
     ]),
     ("Máquina", [
-        ("format [--alloc E] [--block-size B] [--blocks N] [--raid R] [--disks N] "
-         "[--disk-type hdd|ssd] [--bpt N] [--wl on|off] [--sched A] [-y]",
-         "monta um hardware novo e formata; E = contiguous|fat|indexed, R = none|0|1|4|5, "
-         "--blocks = blocos por disco, --bpt = blocos por trilha"),
+        ("format [--alloc E] [--block-size B] [--blocks N] [--raid R] [--disks N] [--disk-type hdd|ssd] "
+         "[--bpt N] [--wl on|off] [--sched A] [--root-password P] [-y] 🔒",
+         "monta hardware novo, formata e instala o sistema base"),
     ]),
     ("Outros", [
-        ("repeat <N> <comando>", "executa o comando N vezes (saída resumida)"),
-        ("source <roteiro.txt>", "executa os comandos de um arquivo"),
-        ("clear", "limpa a tela"),
-        ("help", "esta ajuda"),
-        ("exit", "sai (a máquina já está salva)"),
+        ("repeat <N> <comando> | source <roteiro.txt>", "repete um comando / executa roteiro do computador"),
+        ("clear | help | exit", "limpa a tela / esta ajuda / sai (a máquina já está salva)"),
     ]),
 ]
 
 
-class UsageError(Exception):
-    pass
-
-
-def parse_args(arg: str, flags=(), options=(), aliases=None):
-    """Separa flags (-p), opções com valor (--size 10KB / --size=10KB) e argumentos posicionais."""
-    aliases = aliases or {}
-    try:
-        tokens = shlex.split(arg)
-    except ValueError:
-        raise UsageError("aspas não fechadas") from None
-    found, opts, pos = set(), {}, []
-    i, only_positional = 0, False
-    while i < len(tokens):
-        tok = tokens[i]
-        i += 1
-        if only_positional or tok == "-" or not tok.startswith("-") or tok[1:].isdigit():
-            pos.append(tok)
-            continue
-        if tok == "--":
-            only_positional = True
-            continue
-        name, eq, value = tok.partition("=")
-        name = aliases.get(name, name)
-        if name in flags and not eq:
-            found.add(name)
-        elif name in options:
-            if not eq:
-                if i >= len(tokens):
-                    raise UsageError(f"a opção {name} exige um valor")
-                value = tokens[i]
-                i += 1
-            opts[name] = value
-        else:
-            raise UsageError(f"opção desconhecida: {tok}")
-    return found, opts, pos
-
-
-def parse_int(text: str, what: str) -> int:
-    try:
-        return int(text)
-    except ValueError:
-        raise UsageError(f"{what} deve ser um número inteiro") from None
-
-
-def generate_content(name: str, size: int) -> bytes:
-    """Conteúdo de teste legível e determinístico com exatamente `size` bytes."""
-    chunks, total, i = [], 0, 1
-    label = name.encode()
-    while total < size:
-        line = label + f" :: linha {i:05d} :: conteudo simulado\n".encode()
-        chunks.append(line)
-        total += len(line)
-        i += 1
-    return b"".join(chunks)[:size]
-
-
-class Shell(cmd.Cmd):
+class Shell(SecurityCommands, cmd.Cmd):
     def __init__(self, kernel: Kernel, image_path: str, console: Console, interactive: bool = True):
         super().__init__()
         self.kernel = kernel
@@ -154,15 +114,36 @@ class Shell(cmd.Cmd):
         self.interactive = interactive
         self.cwd = ROOT_ID
         self.trace = "resumo"
+        self.sec_trace = False
         self.last_error: str | None = None
+        self.session: Credentials | None = self.root_credentials()
         self._update_prompt()
 
-    # ================================================================ infraestrutura
+    # ================================================================ sessão
+    def root_credentials(self) -> Credentials | None:
+        acc = self.kernel.accounts
+        if acc is not None and "root" in acc.users:
+            return acc.credentials("root")
+        if self.kernel.fs is not None:
+            return Credentials(0, 0, "root", "root", frozenset({0}))
+        return None
+
+    @property
+    def cred(self) -> Credentials:
+        if self.session is None:
+            raise FSError("nenhum usuário autenticado: use 'login --user <nome>'")
+        return self.session
+
     @property
     def fs(self):
         if self.kernel.fs is None:
             raise FSError(self.kernel.fs_error or "sistema de arquivos não montado")
         return self.kernel.fs
+
+    @property
+    def mon(self):
+        self.fs
+        return self.kernel.monitor
 
     @property
     def cwd_path(self) -> str:
@@ -171,20 +152,55 @@ class Shell(cmd.Cmd):
             return "/"
         return fs.path_of(fs.inodes[self.cwd])
 
+    def prompt_text(self) -> str:
+        if self.session is None:
+            return "simos (sem sessão)> "
+        return f"{self.session.name}@simos:{self.cwd_path}{'#' if self.session.is_root else '$'} "
+
     def _update_prompt(self) -> None:
-        if self.interactive and sys.stdout.isatty():
+        text = self.prompt_text()
+        if self.interactive and sys.stdout.isatty() and self.session is not None:
+            user, _, rest = text.partition("@simos:")
+            color = "31" if self.session.is_root else "32"
             # \001 e \002 avisam o readline que as sequências ANSI não ocupam espaço na tela.
-            self.prompt = f"\001\033[1;36m\002simos\001\033[0m\002:\001\033[1;34m\002{self.cwd_path}\001\033[0m\002> "
+            self.prompt = (f"\001\033[1;{color}m\002{user}@simos\001\033[0m\002:"
+                           f"\001\033[1;34m\002{rest[:-2]}\001\033[0m\002{rest[-2:]}")
         else:
-            self.prompt = f"simos:{self.cwd_path}> "
+            self.prompt = text
 
     def _ok(self, msg: str) -> None:
         self.console.print(Text(msg, style="dim"))
 
+    def ask_secret(self, prompt: str, given: str | None) -> str:
+        """Senha vinda da opção (--password) ou digitada com eco de '*'."""
+        if given is not None:
+            self.console.print(Text(f"{prompt}{'*' * len(given)}"))
+            return given
+        if not self.interactive:
+            raise UsageError("em roteiros a senha deve ser informada com --password")
+        return read_secret(prompt)
+
+    # ================================================================ ciclo de comando
     def onecmd(self, line: str) -> bool:
         self.last_error = None
+        name, _, _ = self.parseline(line)
+        if self.kernel.monitor is not None:
+            self.kernel.monitor.decisions = []
         try:
+            recovery = self.kernel.fs is None and name == "format"  # console de recuperação
+            if name and name not in NO_LOGIN and not recovery:
+                self.cred
+                if name in PRIVILEGED and self.kernel.monitor is not None:
+                    self.kernel.monitor.require_root(self.cred, name)
+                elif name in PRIVILEGED and not self.cred.is_root:
+                    raise PrivilegeError(name, self.cred)
             return bool(super().onecmd(line))
+        except AccessDenied as e:
+            self.last_error = str(e)
+            self.console.print(sec_render.render_acl_check(e.decision, str(e)[0].upper() + str(e)[1:] + "."))
+        except PrivilegeError as e:
+            self.last_error = str(e)
+            self.console.print(sec_render.render_privilege_denied(str(e)))
         except FSError as e:
             self.last_error = str(e)
             self.console.print(Text(f"erro: {e}", style="bold red"))
@@ -194,7 +210,14 @@ class Shell(cmd.Cmd):
         return False
 
     def postcmd(self, stop, line):
-        """Após cada comando: despacha a fila de E/S, mostra o escalonamento e salva a máquina."""
+        """Após cada comando: alertas → log, rastro de ACL, fila de E/S despachada, máquina salva."""
+        alerts = self.kernel.flush_alerts()
+        for a in alerts:
+            self.console.print(Text(f"[ALERTA DE INTEGRIDADE] {a}", style="bold red"))
+        mon = self.kernel.monitor
+        if self.sec_trace and mon is not None and mon.decisions:
+            self.console.print(sec_render.render_acl_trace(mon.decisions))
+            mon.decisions = []
         report = self.kernel.io.dispatch()
         if report is not None and self.trace != "off":
             self.console.print()
@@ -231,13 +254,8 @@ class Shell(cmd.Cmd):
             if child.name.startswith(prefix)
         ]
 
-    def run_script(self, path: str) -> bool:
-        """Executa um roteiro ecoando cada comando. Linhas com '#' são exibidas como comentário."""
-        try:
-            with open(path, encoding="utf-8") as f:
-                lines = f.read().splitlines()
-        except OSError as e:
-            raise FSError(f"não foi possível ler o roteiro '{path}': {e.strerror}") from None
+    def run_lines(self, lines: list[str], echo_prefix: str | None = None) -> bool:
+        """Executa comandos ecoando cada um. Linhas com '#' são exibidas como comentário."""
         for line in lines:
             stripped = line.strip()
             if not stripped:
@@ -246,12 +264,21 @@ class Shell(cmd.Cmd):
             if stripped.startswith("#"):
                 self.console.print(Text(stripped, style="italic grey62"))
                 continue
-            self.console.print(Text(f"simos:{self.cwd_path}> ", style="bold cyan") + Text(stripped, style="bold"))
+            prefix = echo_prefix if echo_prefix is not None else self.prompt_text()
+            self.console.print(Text(prefix, style="bold cyan") + Text(stripped, style="bold"))
             stop = self.onecmd(stripped)
             self.postcmd(stop, stripped)
             if stop:
                 return True
         return False
+
+    def run_script(self, path: str) -> bool:
+        try:
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError as e:
+            raise FSError(f"não foi possível ler o roteiro '{path}': {e.strerror}") from None
+        return self.run_lines(lines)
 
     # ================================================================ navegação
     def do_pwd(self, arg):
@@ -259,22 +286,22 @@ class Shell(cmd.Cmd):
 
     def do_cd(self, arg):
         _, _, pos = parse_args(arg)
-        target = self.fs.resolve(pos[0] if pos else "/", self.cwd)
-        if not target.is_dir:
-            raise FSError(f"'{pos[0]}' não é um diretório")
-        self.cwd = target.id
+        self.cwd = self.mon.chdir(self.cred, pos[0] if pos else "/", self.cwd).id
 
     def do_ls(self, arg):
         flags, _, pos = parse_args(arg, flags={"-l"})
-        nodes = self.fs.listdir(pos[0] if pos else ".", self.cwd)
-        self.console.print(render.render_ls(self.fs, nodes, "-l" in flags))
+        nodes = self.mon.listdir(self.cred, pos[0] if pos else ".", self.cwd)
+        self.console.print(render.render_ls(self.fs, nodes, "-l" in flags, self.kernel.accounts))
 
     def do_tree(self, arg):
         _, _, pos = parse_args(arg)
-        start = self.fs.resolve(pos[0] if pos else "/", self.cwd)
+        start = self.mon.walk(self.cred, pos[0] if pos else "/", self.cwd)
         if not start.is_dir:
             raise FSError(f"'{pos[0]}' não é um diretório")
-        self.console.print(render.render_tree(self.fs, start))
+        self.mon.check(self.cred, start, R | X)
+        cred = self.cred
+        visible = lambda d: self.mon.can(cred, d, R | X)  # noqa: E731
+        self.console.print(render.render_tree(self.fs, start, visible))
 
     # ================================================================ criar
     def do_mkdir(self, arg):
@@ -282,18 +309,20 @@ class Shell(cmd.Cmd):
         if not pos:
             raise UsageError("mkdir [-p] <diretório>...")
         for path in pos:
-            d = self.fs.mkdir(path, self.cwd, parents="-p" in flags)
+            d = self.mon.mkdir(self.cred, path, self.cwd, parents="-p" in flags)
             self._ok(f"diretório criado: {self.fs.path_of(d)}")
 
-    def _payload(self, name: str, opts: dict, text_parts: list[str], allow_empty: bool) -> bytes:
+    def _payload(self, name: str, opts: dict, text_parts: list[str], allow_empty: bool,
+                 escapes: bool = False) -> bytes:
         if "--size" in opts and ("--content" in opts or text_parts):
             raise UsageError("use --size ou um texto, não ambos")
         if "--size" in opts:
             return generate_content(name, parse_size(opts["--size"]))
-        if "--content" in opts:
-            return opts["--content"].encode()
-        if text_parts:
-            return " ".join(text_parts).encode()
+        text = opts["--content"] if "--content" in opts else " ".join(text_parts) if text_parts else None
+        if text is not None:
+            if escapes:  # -e: interpreta \n e \t (para escrever roteiros de várias linhas)
+                text = text.replace("\\n", "\n").replace("\\t", "\t")
+            return text.encode()
         if not allow_empty:
             raise UsageError("informe um texto ou --size N")
         return b""
@@ -303,16 +332,17 @@ class Shell(cmd.Cmd):
         where = compress_runs(data) if data else "nenhum bloco de dados"
         if meta:
             where = f"índice {meta[0]} → {where}"
-        self._ok(f"{verb}: {self.fs.path_of(inode)} ({fmt_size(inode.size)}; blocos lógicos: {where})")
+        cipher = " | conteúdo cifrado" if inode.encrypted else ""
+        self._ok(f"{verb}: {self.fs.path_of(inode)} ({fmt_size(inode.size)}; blocos lógicos: {where}{cipher})")
 
     def do_create(self, arg):
-        _, opts, pos = parse_args(
-            arg, options={"--size", "--content"}, aliases={"-s": "--size", "-c": "--content"}
-        )
+        flags, opts, pos = parse_args(arg, flags={"-e"}, options={"--size", "--content", "--key"},
+                                      aliases={"-s": "--size", "-c": "--content", "-k": "--key"})
         if len(pos) != 1:
-            raise UsageError('create <arquivo> [--size 10KB | --content "texto"]')
+            raise UsageError('create <arquivo> [--size 10KB | --content "texto"] [-e] [--key K]')
         name = pos[0].rstrip("/").rpartition("/")[2]
-        f = self.fs.create(pos[0], self._payload(name, opts, [], allow_empty=True), self.cwd)
+        payload = self._payload(name, opts, [], allow_empty=True, escapes="-e" in flags)
+        f = self.mon.create(self.cred, pos[0], self.cwd, payload, key=opts.get("--key"))
         self._report_blocks("arquivo criado", f)
 
     def do_touch(self, arg):
@@ -320,10 +350,18 @@ class Shell(cmd.Cmd):
 
     # ================================================================ ler
     def do_cat(self, arg):
-        flags, _, pos = parse_args(arg, flags={"-a", "--all"}, aliases={"--all": "-a"})
+        flags, opts, pos = parse_args(arg, flags={"-a", "--all"}, options={"--key"},
+                                      aliases={"--all": "-a", "-k": "--key"})
         if len(pos) != 1:
-            raise UsageError("cat [-a] <arquivo>")
-        data = self.fs.read(pos[0], self.cwd)
+            raise UsageError("cat [-a] <arquivo> [--key K]")
+        try:
+            data = self.mon.read(self.cred, pos[0], self.cwd, key=opts.get("--key"))
+        except EncryptedContent as e:
+            cipher = e.blob[HEADER_SIZE:HEADER_SIZE + 24]
+            self.console.print(Text(f"[CONTEÚDO CRIPTOGRAFADO] 0x{cipher.hex().upper()}… "
+                                    f"({len(e.blob) - HEADER_SIZE} bytes cifrados)", style="bold yellow"))
+            self.console.print(Text("use --key <chave> para decifrar", style="dim"))
+            return
         shown = data if "-a" in flags else data[:CAT_LIMIT]
         self.console.print(Text(shown.decode(errors="replace")), end="" if shown.endswith(b"\n") else "\n")
         if len(shown) < len(data):
@@ -336,36 +374,39 @@ class Shell(cmd.Cmd):
         _, _, pos = parse_args(arg)
         if len(pos) != 1:
             raise UsageError("stat <caminho>")
-        self.console.print(render.render_stat(self.fs, self.fs.resolve(pos[0], self.cwd)))
+        node = self.mon.stat(self.cred, pos[0], self.cwd)
+        self.console.print(render.render_stat(self.fs, node, self.kernel.accounts))
 
     # ================================================================ atualizar
-    def _update(self, arg, method, verb, create_missing=False):
-        _, opts, pos = parse_args(arg, options={"--size"}, aliases={"-s": "--size"})
+    def _update(self, arg, verb, append=False, create_missing=False):
+        flags, opts, pos = parse_args(arg, flags={"-e"}, options={"--size", "--key"},
+                                      aliases={"-s": "--size", "-k": "--key"})
         if not pos:
-            raise UsageError(f"{verb} <arquivo> <texto> | --size N")
+            raise UsageError(f"{verb} <arquivo> <texto> | --size N [-e] [--key K]")
         name = pos[0].rstrip("/").rpartition("/")[2]
-        payload = self._payload(name, opts, pos[1:], allow_empty=False)
+        payload = self._payload(name, opts, pos[1:], allow_empty=False, escapes="-e" in flags)
+        key = opts.get("--key")
         if create_missing and not self.fs.exists(pos[0], self.cwd):
-            f = self.fs.create(pos[0], payload, self.cwd)
+            f = self.mon.create(self.cred, pos[0], self.cwd, payload, key=key)
             self._report_blocks("arquivo criado", f)
             return
-        f = method(pos[0], payload, self.cwd)
+        f = self.mon.write(self.cred, pos[0], self.cwd, payload, key=key, append=append)
         self._report_blocks("arquivo atualizado", f)
 
     def do_write(self, arg):
-        self._update(arg, self.fs.write, "write")
+        self._update(arg, "write")
 
     def do_write_file(self, arg):
-        self._update(arg, self.fs.write, "write_file", create_missing=True)
+        self._update(arg, "write_file", create_missing=True)
 
     def do_append(self, arg):
-        self._update(arg, self.fs.append, "append")
+        self._update(arg, "append", append=True)
 
     def do_mv(self, arg):
         _, _, pos = parse_args(arg)
         if len(pos) != 2:
             raise UsageError("mv <origem> <destino>")
-        node = self.fs.move(pos[0], pos[1], self.cwd)
+        node = self.mon.move(self.cred, pos[0], pos[1], self.cwd)
         self._ok(f"movido: {pos[0]} → {self.fs.path_of(node)}")
 
     # ================================================================ deletar
@@ -374,7 +415,7 @@ class Shell(cmd.Cmd):
         if not pos:
             raise UsageError("rm [-r] <caminho>...")
         for path in pos:
-            n = self.fs.remove(path, self.cwd, recursive="-r" in flags)
+            n = self.mon.remove(self.cred, path, self.cwd, recursive="-r" in flags)
             self._ok(f"removido: {path}" + (f" ({n} objetos)" if n > 1 else ""))
 
     def do_rmdir(self, arg):
@@ -382,7 +423,7 @@ class Shell(cmd.Cmd):
         if not pos:
             raise UsageError("rmdir <diretório>...")
         for path in pos:
-            self.fs.rmdir(path, self.cwd)
+            self.mon.rmdir(self.cred, path, self.cwd)
             self._ok(f"diretório removido: {path}")
 
     # ================================================================ sistema de arquivos
@@ -430,6 +471,7 @@ class Shell(cmd.Cmd):
     def do_io_sched(self, arg):
         _, _, pos = parse_args(arg)
         if pos:
+            self.mon.require_root(self.cred, "io_sched")
             try:
                 self.kernel.io.set_algorithm(pos[0])
             except ValueError as e:
@@ -486,7 +528,8 @@ class Shell(cmd.Cmd):
         _, _, pos = parse_args(arg)
         if len(pos) != 1:
             raise UsageError("raid_map <arquivo>")
-        self.console.print(io_render.render_raid_map(self.kernel, self.fs.resolve(pos[0], self.cwd)))
+        node = self.mon.stat(self.cred, pos[0], self.cwd)
+        self.console.print(io_render.render_raid_map(self.kernel, node))
 
     def do_raid_fail(self, arg):
         raid = self._raid()
@@ -588,12 +631,12 @@ class Shell(cmd.Cmd):
             arg,
             flags={"-y", "--yes"},
             options={"--alloc", "--block-size", "--blocks", "--raid", "--disks", "--disk-type",
-                     "--bpt", "--wl", "--sched"},
+                     "--bpt", "--wl", "--sched", "--root-password"},
             aliases={"--yes": "-y", "-a": "--alloc", "-b": "--block-size", "-n": "--blocks"},
         )
         if pos:
             raise UsageError("format [--alloc E] [--block-size B] [--blocks N] [--raid R] [--disks N] "
-                             "[--disk-type hdd|ssd] [--bpt N] [--wl on|off] [--sched A] [-y]")
+                             "[--disk-type hdd|ssd] [--bpt N] [--wl on|off] [--sched A] [--root-password P] [-y]")
         old = self.kernel.config
         cfg = HardwareConfig(**vars(old))
         if "--block-size" in opts:
@@ -620,14 +663,17 @@ class Shell(cmd.Cmd):
             sched = normalize(opts.get("--sched", self.kernel.io.algorithm))
         except ValueError as e:
             raise UsageError(str(e)) from None
-        new_kernel = Kernel.create(cfg, strategy, sched)
+        root_password = opts.get("--root-password", "root")
+        new_kernel = Kernel.create(cfg, strategy, sched, root_password=root_password)
         fs = self.kernel.fs
         if self.interactive and "-y" not in flags and (fs is None or len(fs.inodes) > 1):
             answer = input("Isso apagará todo o conteúdo dos discos. Confirmar? (s/N) ")
             if answer.strip().lower() not in ("s", "sim", "y", "yes"):
                 self._ok("formatação cancelada")
                 return
+        install_io = new_kernel.io.dispatch()
         self.kernel, self.cwd = new_kernel, ROOT_ID
+        self.session = self.root_credentials()
         vol = new_kernel.volume
         self.console.print(Text(
             f"Máquina montada: {vol.describe()} | {cfg.blocks} blocos de {fmt_size(cfg.block_size)} por disco | "
@@ -637,6 +683,11 @@ class Shell(cmd.Cmd):
             f"Sistema de arquivos criado: alocação {new_kernel.fs.allocator.label} | "
             f"{plural(meta, 'bloco')} de metadados | {new_kernel.fs.layout.inode_count} i-nodes"
             + (f" | escalonador {new_kernel.io_label}" if cfg.disk_type == "hdd" else ""), style="bold green"))
+        self.console.print(Text(
+            f"Sistema base instalado (/etc, /home, /root, /var/log; {install_io.total_requests} requisições de E/S). "
+            f"Sessão: root (MODO_KERNEL)"
+            + (" | senha padrão do root: 'root' — troque com passwd" if "--root-password" not in opts else ""),
+            style="dim"))
 
     # ================================================================ outros
     def do_repeat(self, arg):
@@ -649,6 +700,7 @@ class Shell(cmd.Cmd):
         try:
             for _ in range(n):
                 self.onecmd(command)
+                self.kernel.flush_alerts()
                 report = self.kernel.io.dispatch()
                 if report:
                     requests += report.total_requests
@@ -682,9 +734,8 @@ class Shell(cmd.Cmd):
             for usage, desc in commands:
                 table.add_row("  " + usage, desc)
         self.console.print(table)
-        self.console.print(
-            Text("Caminhos podem ser absolutos (/home/user/doc.txt) ou relativos (doc.txt, ../x, ./y).", style="dim")
-        )
+        self.console.print(Text("🔒 = operação privilegiada (MODO_KERNEL: root ou sudo). Caminhos podem ser "
+                                "absolutos (/home/user/doc.txt) ou relativos (doc.txt, ../x).", style="dim"))
 
     def do_exit(self, arg):
         return True

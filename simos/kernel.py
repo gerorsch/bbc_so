@@ -4,7 +4,9 @@
      ├── discos físicos (HDD/SSD)            simos/hw
      ├── volume (disco único ou RAID)        simos/io/volume.py
      ├── gerente de E/S (fila + escalonador) simos/io/manager.py
-     └── sistema de arquivos                 simos/fs
+     ├── sistema de arquivos                 simos/fs
+     └── segurança                           simos/security
+           contas (/etc/passwd...), monitor de referência (ACL), auditoria, antivírus
 
 A imagem salva em arquivo contém o estado de cada disco físico (geometria,
 posição da cabeça, FTL do SSD, falhas) e o conteúdo bruto de cada um. O sistema
@@ -26,17 +28,22 @@ from .io.log import IOLog
 from .io.manager import IOManager
 from .io.scheduler import ALGORITHMS
 from .io.volume import RAIDVolume, make_volume
+from .security.accounts import Accounts
+from .security.antivirus import Antivirus
+from .security.audit import AuditLog
+from .security.install import install_base_system
+from .security.monitor import ReferenceMonitor
 
 IMAGE_MAGIC = b"SIMOSIMG"
 IMAGE_VERSION = 1
-MIN_BLOCK_SIZE, MAX_BLOCK_SIZE = 128, 64 * 1024
+MIN_BLOCK_SIZE, MAX_BLOCK_SIZE = 512, 64 * 1024
 MAX_DISKS = 8
 
 
 @dataclass
 class HardwareConfig:
     block_size: int = 4096
-    blocks: int = 32  # blocos por disco físico
+    blocks: int = 64  # blocos por disco físico
     disk_type: str = "hdd"  # hdd | ssd
     disks: int = 1
     raid: str | None = None  # None | "0" | "1" | "4" | "5"
@@ -82,14 +89,22 @@ class Kernel:
         self.io = IOManager(disks, self.log, sched)
         self.fs: FileSystem | None = None
         self.fs_error = ""
+        self.accounts: Accounts | None = None
+        self.audit: AuditLog | None = None
+        self.monitor: ReferenceMonitor | None = None
+        self.antivirus: Antivirus | None = None
 
     # ================================================================ criação
     @classmethod
-    def create(cls, config: HardwareConfig, strategy: str, sched: str = "sstf") -> "Kernel":
-        """Monta o hardware novo e formata o volume com o sistema de arquivos."""
+    def create(cls, config: HardwareConfig, strategy: str, sched: str = "sstf",
+               install: bool = True, root_password: str = "root") -> "Kernel":
+        """Monta o hardware novo, formata o volume e instala o sistema base (contas, logs...)."""
         config.validate()
         k = cls(config, [config.new_disk(i) for i in range(config.disks)], sched)
         k.fs = FileSystem.mkfs(k.volume, strategy)
+        if install:
+            install_base_system(k.fs, root_password)
+        k._attach_security()
         return k
 
     def mount(self) -> None:
@@ -97,10 +112,27 @@ class Kernel:
         try:
             self.fs = FileSystem.mount(self.volume)
             self.fs_error = ""
+            self._attach_security()
         except FSError as e:
             self.fs = None
             self.fs_error = f"sistema de arquivos indisponível: {e}"
         self.log.drain()
+
+    def _attach_security(self) -> None:
+        self.accounts = Accounts(self.fs)
+        self.accounts.load()
+        self.audit = AuditLog(self.fs)
+        self.monitor = ReferenceMonitor(self.fs, self.accounts, self.audit)
+        self.antivirus = Antivirus(self.fs, self.audit, self.monitor)
+
+    def flush_alerts(self) -> list[str]:
+        """Leva para o log de auditoria os alertas de integridade gerados pelas leituras."""
+        if self.fs is None or not self.fs.dev.alerts:
+            return []
+        alerts, self.fs.dev.alerts = self.fs.dev.alerts, []
+        for msg in alerts:
+            self.audit.record("INTEGRIDADE", msg)
+        return alerts
 
     @property
     def io_label(self) -> str:

@@ -13,18 +13,21 @@ Simulador de sistema operacional modular, desenvolvido em etapas. Cada etapa usa
 |---|---|---|
 | 1 | Sistema de arquivos: árvore, CRUD, alocação de blocos e fragmentação | ✅ |
 | 2 | Entrada/Saída: fila e escalonamento do braço do disco, SSD (FTL e wear leveling) e RAID 0/1/4/5 | ✅ |
-| 3 | Segurança e proteção | — |
+| 3 | Segurança: usuários e grupos, modo usuário × kernel, ACL rwx, criptografia em repouso, integridade e antivírus | ✅ |
 | 4 | Gerenciamento de memória | — |
 | 5 | Gerenciamento de processos | — |
 
 ## Arquitetura
 
 ```
- shell (comandos)
+ shell (comandos) — sessão com as credenciais do usuário (MODO_USUARIO ou MODO_KERNEL)
    │
  Kernel ─────────────────────────────────────────────────────────── simos/kernel.py
    │
+ Monitor de referência (Etapa 3)      ACL rwx, sudo, auditoria      simos/security/
+   │  todo acesso de usuário a arquivo passa por aqui
  Sistema de arquivos (Etapa 1)        árvore, i-nodes, alocação     simos/fs/
+   │  registro de integridade: SHA-256 de cada bloco (Etapa 3)
    │  lê/grava "blocos lógicos" 0..N-1
  Volume (Etapa 2)                     disco único ou RAID 0/1/4/5   simos/io/volume.py
    │  traduz em operações nos discos físicos
@@ -42,7 +45,7 @@ A máquina inteira (configuração do hardware, estado de cada disco e conteúdo
 - [rich](https://github.com/Textualize/rich) (saída colorida no terminal): `pip install -r requirements.txt`
 
 ```bash
-# Shell interativo (cria simos.img: 1 HDD com 32 blocos de 4 KB e alocação indexada, se não existir)
+# Shell interativo (cria simos.img: 1 HDD com 64 blocos de 4 KB, alocação indexada e o sistema base)
 python main.py
 
 # Máquina nova com outra configuração
@@ -58,18 +61,39 @@ python main.py demos/etapa2_escalonamento.txt   # Exemplo 2.1 + comparação dos
 python main.py demos/etapa2_raid5.txt           # Exemplo 2.2: RAID 5, falha simulada e reconstrução
 python main.py demos/etapa2_raid_niveis.txt     # RAID 0, 1 e 4 comparados
 python main.py demos/etapa2_ssd.txt             # SSD: coleta de lixo e wear leveling (com e sem)
+python main.py demos/etapa3_acl.txt             # Exemplo 3.1: usuários, modos, ACL, sudo e auditoria
+python main.py demos/etapa3_cripto_antivirus.txt  # Exemplo 3.2: criptografia, ataques ao disco e antivírus
 ```
+
+O console começa como **root** (MODO_KERNEL), como um console de manutenção. A senha inicial do root é `root` (ou a informada em `--root-password` / `format --root-password`). Para trabalhar como usuário comum: `login --user <nome>`.
 
 Dentro do shell, `help` lista os comandos e a tecla Tab completa comandos e caminhos. O comando `format` troca o hardware ou a estratégia a qualquer momento, por exemplo `format --raid 5 --disks 3 --alloc fat`.
 
 ## Comandos
 
+🔒 = operação privilegiada: só em MODO_KERNEL (root, ou um membro do grupo `admin` via `sudo`).
+
 | Comando | Descrição |
 |---|---|
+| `login [--user U] [--password P]`, `logout`, `whoami`, `id [U]`, `users`, `groups [U]` | sessão e identidade |
+| `sudo [--password P] <comando>` | executa um comando em MODO_KERNEL (grupo `admin`) |
+| `passwd [U] [--password NOVA] [--old ATUAL]` | troca de senha (de outro usuário, só o root) |
+| `useradd <U> [--password P] [--group G] [--groups g1,g2]` 🔒, `userdel <U> [--remove-home]` 🔒 | contas (cria `/home/U`) |
+| `groupadd <G>` 🔒, `groupdel <G>` 🔒, `usermod <U> --add-group G \| --remove-group G` 🔒 | grupos |
+| `chmod <modo> <caminho>...` | permissões rwx (octal `750` ou simbólico `u+x,g-w`); só o dono ou o root |
+| `chown <U>[:<G>] <caminho>...` 🔒 | dono e grupo |
+| `access_matrix [dir]` | matriz de acesso: direitos efetivos de cada usuário sobre cada objeto |
+| `encrypt_file <arq> --key K`, `decrypt_file <arq> --key K` | criptografia em repouso |
+| `antivirus_scan [caminho] [--repair] [--quarantine] [--all]` 🔒 | integridade dos blocos e assinaturas maliciosas |
+| `block_dump <bloco> \| --file <arq> [--part N] [--physical]` 🔒 | conteúdo bruto de um bloco (hex) |
+| `block_tamper <bloco> \| --file <arq> [--part N] [--text T] [--physical]` 🔒 | ataque simulado: escreve direto no disco |
+| `exec <arquivo>` | executa um roteiro guardado no sistema (exige r e x; antivírus em tempo real) |
+| `audit_log [--tail N]` | log de auditoria `/var/log/seguranca.log` (root e grupo `admin`) |
+| `sec_trace [on\|off]` | mostra cada verificação de ACL feita pelos comandos |
 | `pwd`, `cd [caminho]`, `ls [-l] [caminho]`, `tree [caminho]` | navegação |
 | `mkdir [-p] <dir>...` | criar diretório(s) |
-| `create <arq> [--size 10KB \| --content "texto"]` | criar arquivo |
-| `cat [-a] <arq>` / `read_file <arq>` | ler o conteúdo |
+| `create <arq> [--size 10KB \| --content "texto"] [-e] [--key K]` | criar arquivo (`-e` interpreta `\n`; `--key` já grava cifrado) |
+| `cat [-a] <arq> [--key K]` / `read_file <arq> [--key K]` | ler o conteúdo |
 | `stat <caminho>` | i-node e blocos (início/comprimento, cadeia FAT ou ponteiros do índice) |
 | `write <arq> <texto> \| --size N` | sobrescrever (cresce ou encolhe) |
 | `write_file <arq> <texto> \| --size N` | como `write`, mas cria o arquivo se não existir |
@@ -77,16 +101,16 @@ Dentro do shell, `help` lista os comandos e a tecla Tab completa comandos e cami
 | `mv <origem> <destino>` | renomear ou mover |
 | `rm [-r] <caminho>...`, `rmdir <dir>...` | remover |
 | `fs_status [--details]` | mapa do disco e relatório de fragmentação |
-| `defrag` | compactar o disco |
+| `defrag` 🔒 | compactar o disco |
 | `io_trace [off\|resumo\|detalhado]` | mostrar a fila de E/S gerada por cada comando |
 | `io_sched [fcfs\|sstf\|scan\|cscan\|look\|clook]` | escolher o escalonador do braço |
 | `io_simulate [--alg A \| --all] [--head H] [--tracks N] [--dir up\|down] t1 t2 ...` | escalonar uma fila de trilhas informada |
 | `disk_status` | discos físicos, cabeças, estatísticas e layout do RAID |
 | `raid_map <arq>` | distribuição dos blocos de um arquivo entre os discos e a paridade |
 | `raid_test <arq> [--disk N]` | teste de falha: derruba um disco e lê o arquivo por reconstrução |
-| `raid_fail <N>`, `raid_replace <N>`, `raid_check` | falhar disco, substituir e reconstruir, verificar paridade |
+| `raid_fail <N>`, `raid_replace <N>`, `raid_check`, `raid_test` 🔒 | falhar disco, substituir e reconstruir, verificar paridade |
 | `ssd_status [N]` | páginas, coleta de lixo e desgaste do SSD |
-| `format [--alloc E] [--block-size B] [--blocks N] [--raid R] [--disks N] [--disk-type hdd\|ssd] [--bpt N] [--wl on\|off] [--sched A] [-y]` | montar hardware novo e formatar |
+| `format [--alloc E] [--block-size B] [--blocks N] [--raid R] [--disks N] [--disk-type hdd\|ssd] [--bpt N] [--wl on\|off] [--sched A] [--root-password P] [-y]` 🔒 | montar hardware novo, formatar e instalar o sistema base |
 | `repeat <N> <comando>`, `source <roteiro>` | repetir um comando, executar um roteiro |
 
 ---
@@ -95,7 +119,7 @@ Dentro do shell, `help` lista os comandos e a tecla Tab completa comandos e cami
 
 - **Árvore de diretórios** com caminhos absolutos (`/home/user/doc.txt`) e relativos (`doc.txt`, `../x`, `./y`).
 - **CRUD** de arquivos e diretórios.
-- **Blocos de tamanho fixo** (512 B, 1 KB, 4 KB...), com três estratégias de alocação escolhidas no `format`:
+- **Blocos de tamanho fixo** (512 B, 1 KB, 4 KB, ... até 64 KB), com três estratégias de alocação escolhidas no `format`:
   - **Contígua**: cada arquivo ocupa um trecho de blocos consecutivos (first-fit). Ao crescer, estende no lugar ou é realocado.
   - **Encadeada (FAT)**: a tabela FAT guarda o próximo bloco de cada bloco.
   - **Indexada (i-node)**: cada arquivo tem um bloco de índice com os ponteiros para seus blocos de dados.
@@ -107,10 +131,11 @@ Dentro do shell, `help` lista os comandos e a tecla Tab completa comandos e cami
 Tudo fica nos blocos do volume, como em sistemas de arquivos reais (ext2, FAT):
 
 ```
-Bloco 0           superbloco: geometria, estratégia e posição de cada região
+Bloco 0           superbloco: geometria, estratégia e posição de cada região (+ SHA-256 próprio)
 Blocos seguintes  bitmap de blocos livres (1 bit por bloco)
                   tabela FAT (só na alocação encadeada; 4 bytes por bloco)
-                  tabela de i-nodes (registros de 64 bytes: tipo, tamanho, datas, alocação)
+                  tabela de i-nodes (64 bytes: tipo, flags, permissões, dono, grupo, tamanho, datas, alocação)
+                  tabela de integridade (SHA-256 de cada bloco: o "registro oficial" — Etapa 3)
 Restante          área de dados: arquivos, diretórios e blocos de índice
 ```
 
@@ -165,7 +190,7 @@ O SSD não tem braço (atendimento em ordem de chegada, tempo de acesso uniforme
 - **Over-provisioning** (páginas extras invisíveis ao sistema) e **TRIM** (o sistema de arquivos avisa quando libera um bloco).
 - Métricas: **WAF** (escritas na flash ÷ escritas pedidas), apagamentos por bloco e desvio do desgaste.
 
-Na demo `etapa2_ssd.txt`, o mesmo padrão de escritas dá desgaste de 0 a 16 apagamentos por bloco **sem** wear leveling e de 8 a 10 **com** wear leveling. O custo é um WAF um pouco maior.
+Na demo `etapa2_ssd.txt`, o mesmo padrão de escritas (um arquivo regravado 80 vezes e o resto do disco parado) dá desgaste de 0 a 28 apagamentos por bloco **sem** wear leveling e de 5 a 8 **com** wear leveling (desvio padrão de 11,4 para 0,8).
 
 ### RAID
 
@@ -183,13 +208,67 @@ Na demo `etapa2_ssd.txt`, o mesmo padrão de escritas dá desgaste de 0 a 16 apa
 
 ---
 
+## Etapa 3 — Segurança e Proteção
+
+### Usuários, grupos e senhas
+
+As contas ficam em arquivos do próprio sistema de arquivos simulado, no formato do Unix. Ler ou gravar esses arquivos gera E/S nos discos (Etapa 2), e eles são protegidos pelas permissões:
+
+| Arquivo | Conteúdo | Permissões |
+|---|---|---|
+| `/etc/passwd` | `nome:x:uid:gid:descrição:home` | 644 root:root |
+| `/etc/group` | `nome:x:gid:membros` | 644 root:root |
+| `/etc/shadow` | `nome:$pbkdf2-sha256$iterações$salt$hash` | **600** root:root |
+
+As senhas nunca são guardadas: só o **hash PBKDF2-HMAC-SHA256** com **salt aleatório de 16 bytes** e 100.000 iterações. A conferência é feita em tempo constante (`hmac.compare_digest`). A formatação instala o sistema base: `root`, os grupos `admin` (pode usar sudo) e `users`, os diretórios `/home`, `/root` e `/var/log`, a base de assinaturas e o log de auditoria.
+
+### Modo usuário × modo kernel
+
+- A sessão tem credenciais (uid, gid, grupos). O root (uid 0) trabalha em **MODO_KERNEL**; os demais em **MODO_USUARIO**. O prompt mostra isso: `root@simos:/#` e `carlos@simos:/home/carlos$`.
+- **Operações críticas** (🔒 na tabela de comandos: formatar, mexer no RAID, contas, `chown`, antivírus, acesso direto aos blocos...) são recusadas em modo usuário e registradas no log.
+- `sudo` eleva um comando para MODO_KERNEL se o usuário for do grupo `admin` e confirmar a **própria** senha; ao terminar, a sessão volta ao modo usuário.
+
+### Controle de acesso (ACL rwx)
+
+Cada i-node guarda dono, grupo e 9 bits de permissão (`rwxr-x---` = 750). Todo acesso de usuário a arquivo passa pelo **monitor de referência** (`simos/security/monitor.py`), com as regras POSIX:
+
+- vale a classe do **dono** se o usuário for o dono; senão a do **grupo** se ele pertencer ao grupo do objeto; senão a de **outros**;
+- atravessar um caminho exige `x` em cada diretório; ler exige `r`; alterar exige `w`; executar exige `r` e `x`;
+- criar, apagar ou renomear exige `w` e `x` no diretório pai; `chmod` só pelo dono ou root; `chown` só pelo root;
+- o root ignora `r`/`w`, mas precisa de algum bit `x` para executar um arquivo.
+
+Uma negação mostra o painel do Exemplo 3.1 (objeto, dono, permissões, ação pedida e a classe que decidiu) e é registrada em `/var/log/seguranca.log`. `access_matrix` mostra a **matriz de acesso** (usuários × objetos, com os direitos efetivos), e `sec_trace on` mostra cada verificação feita.
+
+### Criptografia em repouso
+
+`encrypt_file` cifra o conteúdo **antes** de ele ser gravado nos blocos: os blocos físicos só contêm texto cifrado (confira com `block_dump`).
+
+- **Chave**: derivada da senha informada com PBKDF2-SHA256 e salt próprio de cada arquivo.
+- **Cifra**: fluxo SHA-256 em modo contador (keystream = SHA-256(chave ‖ nonce ‖ contador)).
+- **Autenticação**: HMAC-SHA256 sobre cabeçalho e texto cifrado (*encrypt-then-MAC*), que detecta chave errada ou adulteração.
+- O arquivo fica marcado como cifrado no i-node. Ler sem `--key` mostra só o texto cifrado; `write`/`append` com `--key` regravam cifrado; `decrypt_file` volta ao texto claro.
+
+Só a biblioteca padrão do Python é usada (não há AES nela); a construção acima é a de uma PRF em modo contador com MAC.
+
+### Integridade e antivírus
+
+- **Registro oficial**: toda gravação feita pelo sistema de arquivos atualiza o SHA-256 do bloco na tabela de integridade, uma região de metadados no disco. Superbloco e tabela de integridade têm checksum próprio.
+- **Verificação em toda leitura**: se o hash não confere, o bloco foi alterado por fora do sistema de arquivos. Com RAID 1/4/5 o kernel busca a cópia íntegra (espelho ou reconstrução pela paridade), confere o hash e regrava (**auto-correção**, como no ZFS). Sem redundância, a leitura é bloqueada.
+- **`antivirus_scan`**: confere superbloco, tabela de integridade, metadados e todos os blocos em uso, e procura **assinaturas maliciosas** no conteúdo (base em `/etc/assinaturas.db`, com os padrões codificados em hex para a base não se detectar a si mesma). `--repair` corrige pela redundância; `--quarantine` move os infectados para `/quarentena` com permissões 000. Arquivos cifrados têm a integridade conferida, mas o conteúdo não é inspecionado (`[OK - Criptografado e Íntegro]`).
+- **Antivírus em tempo real**: `exec` verifica as assinaturas antes de executar um roteiro.
+- **`block_tamper`** simula o ataque: grava direto no disco sem passar pelo sistema de arquivos. Com `--physical` altera só um disco físico (a redundância do RAID ainda tem a cópia boa); sem ela, grava pelo volume (o RAID também é atualizado e não sobra cópia boa).
+
+---
+
 ## Estrutura do código
 
 ```
 main.py                     ponto de entrada (argumentos, abre/cria a imagem)
-simos/shell.py              shell interativo (comandos, ajuda, roteiros)
-simos/kernel.py             monta hardware + volume + E/S + sistema de arquivos; imagem da máquina
-simos/fs/layout.py          formato em disco: superbloco, i-nodes, bitmap, FAT
+simos/shell.py              shell interativo (sessão, comandos, ajuda, roteiros)
+simos/cli.py                parser de argumentos e leitura de senha
+simos/kernel.py             monta hardware + volume + E/S + sistema de arquivos + segurança; imagem da máquina
+simos/fs/layout.py          formato em disco: superbloco, i-nodes, bitmap, FAT, região de integridade
+simos/fs/integrity.py       registro oficial (SHA-256 por bloco), verificação na leitura e auto-correção
 simos/fs/filesystem.py      árvore, caminhos, CRUD, transações, montagem e compactação
 simos/fs/allocation.py      estratégias: contígua, FAT e indexada
 simos/fs/diagnostics.py     mapa de blocos e fragmentação
@@ -200,6 +279,15 @@ simos/io/volume.py          volume único e RAID 0/1/4/5 (paridade, degradado, r
 simos/io/scheduler.py       FCFS, SSTF, SCAN, C-SCAN, LOOK, C-LOOK
 simos/io/manager.py         despacho da fila: mesclagem, escalonamento, estatísticas
 simos/io/render.py          exibição da E/S, do RAID e do SSD
+simos/security/accounts.py  usuários e grupos em /etc/passwd, /etc/group, /etc/shadow
+simos/security/crypto.py    hash de senhas (PBKDF2) e criptografia de arquivos (SHA-256-CTR + HMAC)
+simos/security/acl.py       credenciais, modos, regra rwx dono/grupo/outros
+simos/security/monitor.py   monitor de referência: todo acesso de usuário passa por ele
+simos/security/audit.py     log de auditoria com rotação
+simos/security/antivirus.py integridade dos blocos, assinaturas e quarentena
+simos/security/install.py   instalação do sistema base na formatação
+simos/security/commands.py  comandos de segurança do shell
+simos/security/render.py    painel de ACL, relatório do antivírus, matriz de acesso, dump
 demos/                      roteiros de demonstração
 tests/                      testes automatizados
 ```

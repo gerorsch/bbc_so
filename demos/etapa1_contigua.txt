@@ -1,5 +1,5 @@
 # Alocação CONTÍGUA: fragmentação externa e compactação
-format --alloc contiguous --block-size 4KB --blocks 16 --raid none --disk-type hdd -y
+format --alloc contiguous --block-size 4KB --blocks 24 --raid none --disk-type hdd -y
 io_trace off
 mkdir /docs
 create /docs/a.txt --size 8KB
