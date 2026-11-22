@@ -50,6 +50,7 @@ class ObjectResult:
     signatures: list[str] = field(default_factory=list)
     quarantined: str | None = None
     repair_failed: bool = False  # pediu correção, mas não havia cópia íntegra
+    quarantine_error: str | None = None
 
     @property
     def clean(self) -> bool:
@@ -162,11 +163,13 @@ class Antivirus:
         for node in list(fs.walk(start)):
             path = fs.path_of(node)
             meta, data_blocks = fs.blocks_of(node)
-            r = ObjectResult(path, "diretório" if node.is_dir else "arquivo", encrypted=node.encrypted)
+            # O swap (Etapa 4) guarda páginas cifradas: só a integridade dos blocos é conferida.
+            r = ObjectResult(path, "diretório" if node.is_dir else "arquivo",
+                             encrypted=node.encrypted or node.is_swap)
             contents = self._check_blocks(meta + data_blocks, r, repair)
             if not node.is_dir:
                 files += 1
-                if not node.encrypted and not r.bad_blocks and path != SIGNATURES_PATH:
+                if not r.encrypted and not r.bad_blocks and path != SIGNATURES_PATH:
                     body = b"".join(contents[b] for b in data_blocks)[:node.size]
                     r.signatures = self.match(body, sigs)
             results.append(r)
@@ -182,7 +185,11 @@ class Antivirus:
         if quarantine:
             for r in results:
                 if r.signatures and r.kind == "arquivo" and not r.path.startswith(QUARANTINE_DIR + "/"):
-                    r.quarantined = self._quarantine(r.path)
+                    try:
+                        r.quarantined = self._quarantine(r.path)
+                    except FSError as e:  # ex.: executável de um processo em execução
+                        r.quarantine_error = str(e)
+                        self.audit.record("ANTIVIRUS", f"{r.path} NÃO foi para a quarentena: {e}")
         self.audit.record("ANTIVIRUS", f"varredura de {fs.path_of(start)}: {files} arquivos, "
                                        f"{sum(r.blocks for r in results)} blocos, "
                                        f"{sum(1 for r in results if not r.clean)} alerta(s)")

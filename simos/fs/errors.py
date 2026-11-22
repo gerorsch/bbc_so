@@ -31,3 +31,7 @@ class NoSpaceError(FSError):
 
 class CorruptImageError(FSError):
     pass
+
+
+class BusyError(FSError):
+    """Arquivo em uso pelo kernel (área de swap ativa ou executável de um processo)."""

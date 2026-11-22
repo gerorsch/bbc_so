@@ -1,0 +1,55 @@
+# Etapa 4 — Integração com as etapas anteriores
+#   Etapa 1: o swap e os executáveis são arquivos do sistema de arquivos
+#   Etapa 2: page faults e swapping viram E/S escalonada nos discos do RAID 5
+#   Etapa 3: ACL no executável, antivírus em tempo real, swap cifrado, root x usuário
+format --alloc indexed --block-size 4KB --blocks 64 --raid 5 --disks 3 --disk-type hdd --virtual 32KB -y
+io_trace off
+swapon --size 64KB
+ls -l /
+cat /etc/fstab
+useradd carlos --password "carlos123"
+mkdir /bin
+create /bin/editor --size 6KB
+chmod 755 /bin/editor
+create /bin/worm -e --content "inicio\n@@REPLICAR@@\nfim"
+chmod 755 /bin/worm
+
+# O carregador confere r+x pela ACL e passa o executável pelo antivírus; o código é paginado sob demanda
+login --user carlos --password "carlos123"
+create_process --name Editor --program /bin/editor --size 16KB
+create_process --name Worm --program /bin/worm --size 4KB
+cat /swapfile
+io_trace resumo
+execute_step --process Editor --instruction "FETCH Página 0"
+execute_step --process Editor --instruction "STORE_DATA Página 2 'segredo do carlos: 4242'"
+io_trace off
+access_pages --process Editor --pages 3-5 --write
+create_process --name Planilha --size 32KB
+access_pages --process Planilha --pages 0-5 --write
+
+# RAM cheia: a página modificada do Editor vai para o swap (E/S no RAID 5, escalonada pelo braço)
+io_trace resumo
+execute_step --process Planilha --instruction "STORE_DATA Página 6 'totais'"
+io_trace off
+access_pages --process Planilha --pages 7
+
+# No disco, o swap só guarda texto cifrado (chave efêmera na RAM); o arquivo fica protegido enquanto ativo
+login --user root --password "root"
+memory_status --swap
+block_dump --file /swapfile --part 2
+rm /swapfile
+write /bin/editor "versão nova"
+antivirus_scan /
+
+# De volta ao carlos: a página volta do swap intacta; escrever no código (r-x) é violação de proteção
+login --user carlos --password "carlos123"
+execute_step --process Editor --instruction "LOAD_DATA Página 2"
+page_table --process Editor
+execute_step --process Editor --instruction "STORE_DATA Página 0 'hack'"
+login --user root --password "root"
+audit_log --tail 3
+
+# A RAM é volátil: reiniciar perde os processos; o swap é reativado vazio a partir do /etc/fstab
+reboot
+ps
+memory_status --swap

@@ -7,6 +7,7 @@ FILE = "file"
 DIR = "dir"
 
 FLAG_ENCRYPTED = 0x01  # conteúdo cifrado (Etapa 3)
+FLAG_SWAP = 0x02  # arquivo de swap (Etapa 4): páginas cifradas com chave efêmera
 
 
 @dataclass
@@ -42,6 +43,10 @@ class Inode:
     @property
     def encrypted(self) -> bool:
         return bool(self.flags & FLAG_ENCRYPTED)
+
+    @property
+    def is_swap(self) -> bool:
+        return bool(self.flags & FLAG_SWAP)
 
     def touch(self) -> None:
         self.modified = time.time()

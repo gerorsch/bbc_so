@@ -25,6 +25,8 @@ from .hw.ssd import SSD
 from .io import render as io_render
 from .io.scheduler import ALGORITHMS, normalize, schedule
 from .kernel import HardwareConfig, Kernel
+from .mem import render as mem_render
+from .mem.commands import MemoryCommands
 from .security import render as sec_render
 from .security.acl import R, X, AccessDenied, Credentials, PrivilegeError
 from .security.commands import SecurityCommands
@@ -39,9 +41,10 @@ PRIVILEGED = {
     "format", "defrag", "compact", "raid_fail", "raid_replace", "raid_check", "raid_test",
     "useradd", "userdel", "groupadd", "groupdel", "usermod", "chown",
     "antivirus_scan", "block_dump", "block_tamper",
+    "memory_compact", "swapon", "swapoff", "reboot",
 }
 # Comandos aceitos sem usuário autenticado.
-NO_LOGIN = {"login", "help", "exit", "quit", "EOF", "clear", "io_simulate"}
+NO_LOGIN = {"login", "help", "exit", "quit", "EOF", "clear", "io_simulate", "page_simulate"}
 
 HELP = [
     ("Sessão e usuários (Etapa 3)", [
@@ -65,6 +68,22 @@ HELP = [
         ("exec <arquivo>", "executa um roteiro guardado no sistema (exige r e x; antivírus em tempo real)"),
         ("audit_log [--tail N]", "log de auditoria /var/log/seguranca.log (root e grupo admin)"),
         ("sec_trace [on|off]", "mostra cada verificação de ACL feita pelos comandos"),
+    ]),
+    ("Processos e memória (Etapa 4)", [
+        ("create_process --name N --size 10KB [--type normal|critical 🔒] [--program /bin/x]",
+         "crítico: contíguo na área reservada | normal: paginado (tabela de páginas, alocação por demanda)"),
+        ("terminate_process --name N | ps", "encerra (dono ou root) / lista processos e memória de cada um"),
+        ("memory_status [--reserved | --virtual | --swap]", "mapa da RAM, ocupação, fragmentação interna/externa"),
+        ("memory_compact --reserved 🔒", "compacta a área reservada (realoca os blocos contíguos)"),
+        ("translate_address --process P --page N [--offset O] | --address A", "página lógica → moldura física"),
+        ('execute_step --process P --instruction "LOAD_DATA Página 2"', "referência à memória (LOAD/STORE/FETCH)"),
+        ('access_pages --process P --pages "0 1 2 0 3" [--write]', "cadeia de referências num processo real"),
+        ("page_table --process P", "tabela de páginas (bits V, R, M, proteção, swap)"),
+        ("page_simulate [--alg A | --all] [--frames 3,4] r1 r2 ...", "simula FIFO, LRU, Segunda Chance e Ótimo"),
+        ("mem_policy [fifo|lru|clock] | mem_fit [first|best|worst]", "consulta/troca (🔒) as políticas"),
+        ("mem_report [--every N | off]", "relatório de ocupação e fragmentação (periódico a cada N ms)"),
+        ("swapon [--size 64KB] [--file F] 🔒 | swapoff 🔒", "ativa/desativa o arquivo de swap (cifrado)"),
+        ("reboot [--reserved 4MB] [--virtual 128KB] [--page-size 4KB] 🔒", "reinicia: a RAM é volátil"),
     ]),
     ("Navegação", [
         ("pwd | cd [caminho]", "diretório atual / muda de diretório (exige x)"),
@@ -95,7 +114,8 @@ HELP = [
     ]),
     ("Máquina", [
         ("format [--alloc E] [--block-size B] [--blocks N] [--raid R] [--disks N] [--disk-type hdd|ssd] "
-         "[--bpt N] [--wl on|off] [--sched A] [--root-password P] [-y] 🔒",
+         "[--bpt N] [--wl on|off] [--sched A] [--reserved 4MB] [--virtual 128KB] [--page-size 4KB] "
+         "[--kernel-size 1MB] [--root-password P] [-y] 🔒",
          "monta hardware novo, formata e instala o sistema base"),
     ]),
     ("Outros", [
@@ -105,7 +125,7 @@ HELP = [
 ]
 
 
-class Shell(SecurityCommands, cmd.Cmd):
+class Shell(SecurityCommands, MemoryCommands, cmd.Cmd):
     def __init__(self, kernel: Kernel, image_path: str, console: Console, interactive: bool = True):
         super().__init__()
         self.kernel = kernel
@@ -222,6 +242,9 @@ class Shell(SecurityCommands, cmd.Cmd):
         if report is not None and self.trace != "off":
             self.console.print()
             self.console.print(io_render.render_io_report(report, self.kernel, self.trace == "detalhado"))
+        mm = self.kernel.memory
+        if mm is not None and mm.report_due():
+            self.console.print(mem_render.render_mem_report(mm))
         self.kernel.save(self.image_path)
         fs = self.kernel.fs
         if fs is None or self.cwd not in fs.inodes:
@@ -631,12 +654,14 @@ class Shell(SecurityCommands, cmd.Cmd):
             arg,
             flags={"-y", "--yes"},
             options={"--alloc", "--block-size", "--blocks", "--raid", "--disks", "--disk-type",
-                     "--bpt", "--wl", "--sched", "--root-password"},
+                     "--bpt", "--wl", "--sched", "--root-password", "--reserved", "--virtual", "--page-size",
+                     "--kernel-size"},
             aliases={"--yes": "-y", "-a": "--alloc", "-b": "--block-size", "-n": "--blocks"},
         )
         if pos:
             raise UsageError("format [--alloc E] [--block-size B] [--blocks N] [--raid R] [--disks N] "
-                             "[--disk-type hdd|ssd] [--bpt N] [--wl on|off] [--sched A] [--root-password P] [-y]")
+                             "[--disk-type hdd|ssd] [--bpt N] [--wl on|off] [--sched A] [--reserved R] "
+                             "[--virtual V] [--page-size P] [--kernel-size K] [--root-password P] [-y]")
         old = self.kernel.config
         cfg = HardwareConfig(**vars(old))
         if "--block-size" in opts:
@@ -658,6 +683,10 @@ class Shell(SecurityCommands, cmd.Cmd):
                 cfg.disks = 1 if cfg.raid is None else max(cfg.disks, {"0": 2, "1": 2, "4": 3, "5": 3}.get(cfg.raid, 2))
         if "--disks" in opts:
             cfg.disks = parse_int(opts["--disks"], "--disks")
+        for opt, attr in (("--reserved", "ram_reserved"), ("--virtual", "ram_virtual"),
+                          ("--page-size", "page_size"), ("--kernel-size", "ram_kernel")):
+            if opt in opts:
+                setattr(cfg, attr, parse_size(opts[opt]))
         strategy = opts.get("--alloc", self.kernel.fs.allocator.key if self.kernel.fs else "indexed")
         try:
             sched = normalize(opts.get("--sched", self.kernel.io.algorithm))
@@ -688,6 +717,8 @@ class Shell(SecurityCommands, cmd.Cmd):
             f"Sessão: root (MODO_KERNEL)"
             + (" | senha padrão do root: 'root' — troque com passwd" if "--root-password" not in opts else ""),
             style="dim"))
+        for line in mem_render.render_boot(new_kernel):
+            self.console.print(line)
 
     # ================================================================ outros
     def do_repeat(self, arg):
@@ -732,7 +763,7 @@ class Shell(SecurityCommands, cmd.Cmd):
         for section, commands in HELP:
             table.add_row(Text(section, style="bold underline"), "")
             for usage, desc in commands:
-                table.add_row("  " + usage, desc)
+                table.add_row(Text("  " + usage), Text(desc))  # Text: '[a|b]' não é marcação do rich
         self.console.print(table)
         self.console.print(Text("🔒 = operação privilegiada (MODO_KERNEL: root ou sudo). Caminhos podem ser "
                                 "absolutos (/home/user/doc.txt) ou relativos (doc.txt, ../x).", style="dim"))

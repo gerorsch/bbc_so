@@ -1,0 +1,39 @@
+# Etapa 4 — Área reservada da RAM: alocação contígua, fragmentação externa e compactação
+# RAM: 4 MB reservados (núcleo base de 1 MB + processos críticos) + 128 KB de memória virtual
+format --alloc indexed --block-size 4KB --blocks 64 --raid none --disk-type hdd --reserved 4MB --kernel-size 1MB --virtual 128KB -y
+io_trace off
+
+# Exemplo 4.1: processos críticos são carregados inteiros, de forma contígua (sem paginação)
+create_process --name "Kernel_DiskDriver" --size 512KB --type critical
+create_process --name "Kernel_NetDriver" --size 1024KB --type critical
+create_process --name "Kernel_CryptoEngine" --size 512KB --type critical
+terminate_process --name "Kernel_NetDriver"
+memory_status --reserved
+
+# O diagnóstico se confirma: há 2 MB livres, mas nenhum bloco contíguo de 1,5 MB
+create_process --name "Kernel_FileCache" --size 1536KB --type critical
+memory_compact --reserved
+create_process --name "Kernel_FileCache" --size 1536KB --type critical
+
+# Tradução por registros base/limite: físico = base + deslocamento (sem tabela de páginas)
+translate_address --process Kernel_DiskDriver --address 0x1F4
+execute_step --process Kernel_CryptoEngine --instruction "LOAD_DATA 0x10"
+
+# Estratégias de escolha da lacuna: first-fit, best-fit e worst-fit
+terminate_process --name "Kernel_DiskDriver"
+memory_status --reserved
+mem_fit best
+create_process --name "Kernel_Timer" --size 256KB --type critical
+mem_fit worst
+create_process --name "Kernel_USB" --size 256KB --type critical
+memory_status --reserved
+
+# Modo usuário (Etapa 3): só o MODO_KERNEL cria processos críticos ou compacta a área reservada
+useradd carlos --password "carlos123"
+login --user carlos --password "carlos123"
+create_process --name "Driver_Pirata" --size 64KB --type critical
+memory_compact --reserved
+terminate_process --name "Kernel_Timer"
+ps
+login --user root --password "root"
+audit_log --tail 4

@@ -1,0 +1,48 @@
+# Etapa 4 — Memória virtual: paginação por demanda, fragmentação interna, page faults e LRU
+# RAM dinâmica de 128 KB = 32 molduras de 4 KB; swap de 64 KB num arquivo do próprio sistema de arquivos
+format --alloc indexed --block-size 4KB --blocks 64 --raid none --disk-type hdd --virtual 128KB --page-size 4KB -y
+io_trace off
+swapon --size 64KB
+
+# Preparação: três processos ocupam a RAM (cada página só ganha moldura quando é usada)
+create_process --name Servico_Log --size 16KB
+create_process --name App_Planilha --size 48KB
+create_process --name App_Editor --size 64KB
+execute_step --process App_Editor --instruction "STORE_DATA Página 0 'Relatório: rascunho v1'"
+access_pages --process Servico_Log --pages 0-3 --write
+access_pages --process App_Planilha --pages 0-11 --write
+access_pages --process App_Editor --pages 1-13 --write
+
+# Exemplo 4.2: processo comum na memória virtual (paginada)
+create_process --name "App_Navegador" --size 10KB --type normal
+access_pages --process App_Navegador --pages 0 1 --write
+translate_address --process App_Navegador --page 1
+access_pages --process App_Planilha --pages 0-11
+execute_step --process App_Navegador --instruction "LOAD_DATA Página 2"
+memory_status --virtual
+page_table --process App_Navegador
+
+# A página expulsa volta do swap com o conteúdo intacto (e expulsa a próxima mais antiga)
+execute_step --process App_Editor --instruction "LOAD_DATA Página 0"
+memory_status --swap
+
+# Outros algoritmos de substituição na mesma máquina
+mem_policy clock
+execute_step --process App_Editor --instruction "LOAD_DATA Página 14"
+mem_policy fifo
+execute_step --process App_Editor --instruction "LOAD_DATA Página 15"
+mem_policy lru
+
+# Comparação na cadeia de referências clássica do livro-texto (3 molduras) e anomalia de Belady
+page_simulate --all --frames 3 7 0 1 2 0 3 0 4 2 3 0 3 2 1 2 0 1 7 0 1
+page_simulate --alg fifo --frames 3,4 1 2 3 4 1 2 5 1 2 3 4 5
+
+# Relatório periódico de ocupação e fragmentação (a cada 10 ms do relógio do sistema)
+mem_report --every 10
+access_pages --process App_Planilha --pages 0-11
+mem_report off
+
+# Proteção de memória: acesso fora do espaço de endereçamento encerra o processo (SIGSEGV)
+execute_step --process App_Navegador --instruction "STORE_DATA Página 5 'invasão'"
+terminate_process --name App_Editor
+memory_status

@@ -14,7 +14,7 @@ Simulador de sistema operacional modular, desenvolvido em etapas. Cada etapa usa
 | 1 | Sistema de arquivos: árvore, CRUD, alocação de blocos e fragmentação | ✅ |
 | 2 | Entrada/Saída: fila e escalonamento do braço do disco, SSD (FTL e wear leveling) e RAID 0/1/4/5 | ✅ |
 | 3 | Segurança: usuários e grupos, modo usuário × kernel, ACL rwx, criptografia em repouso, integridade e antivírus | ✅ |
-| 4 | Gerenciamento de memória | — |
+| 4 | Memória: área reservada contígua + memória virtual paginada, page faults, swap, LRU/FIFO/Segunda Chance, fragmentação e compactação | ✅ |
 | 5 | Gerenciamento de processos | — |
 
 ## Arquitetura
@@ -23,6 +23,12 @@ Simulador de sistema operacional modular, desenvolvido em etapas. Cada etapa usa
  shell (comandos) — sessão com as credenciais do usuário (MODO_USUARIO ou MODO_KERNEL)
    │
  Kernel ─────────────────────────────────────────────────────────── simos/kernel.py
+   │  tabela de processos + relógio do sistema                      simos/proc/, simos/clock.py
+   │
+ Gerência de memória (Etapa 4) ─────────────────────────────────── simos/mem/
+   │  RAM física: área reservada (contígua) + área dinâmica (molduras)  simos/hw/ram.py
+   │  page fault → página vem do executável (FS) ou do swap; páginas modificadas vão para o swap
+   │  o swap é um arquivo do FS: a paginação vira E/S nos discos ↓
    │
  Monitor de referência (Etapa 3)      ACL rwx, sudo, auditoria      simos/security/
    │  todo acesso de usuário a arquivo passa por aqui
@@ -38,6 +44,8 @@ Simulador de sistema operacional modular, desenvolvido em etapas. Cada etapa usa
 ```
 
 A máquina inteira (configuração do hardware, estado de cada disco e conteúdo bruto) é salva em um arquivo de imagem (`simos.img`). O sistema de arquivos não é salvo à parte: ele vive dentro dos blocos dos discos e é **remontado** a cada execução (superbloco → bitmap → tabela de i-nodes → diretórios).
+
+A **RAM é volátil**: processos e memória não vão para a imagem. Cada abertura da imagem (ou `reboot`) é um boot: o núcleo é carregado na área reservada e o swap listado em `/etc/fstab` é reativado, vazio.
 
 ## Requisitos e execução
 
@@ -63,7 +71,12 @@ python main.py demos/etapa2_raid_niveis.txt     # RAID 0, 1 e 4 comparados
 python main.py demos/etapa2_ssd.txt             # SSD: coleta de lixo e wear leveling (com e sem)
 python main.py demos/etapa3_acl.txt             # Exemplo 3.1: usuários, modos, ACL, sudo e auditoria
 python main.py demos/etapa3_cripto_antivirus.txt  # Exemplo 3.2: criptografia, ataques ao disco e antivírus
+python main.py demos/etapa4_reservada.txt       # Exemplo 4.1: área reservada, fragmentação externa e compactação
+python main.py demos/etapa4_virtual.txt         # Exemplo 4.2: paginação, fragmentação interna, page fault, LRU e swap
+python main.py demos/etapa4_integracao.txt      # executável no FS, swap cifrado no RAID 5, ACL, antivírus, reboot
 ```
+
+A memória também é configurável numa máquina nova: `python main.py --new --reserved 4MB --kernel-size 1MB --virtual 128KB --page-size 4KB` (ou as mesmas opções em `format` e `reboot`).
 
 O console começa como **root** (MODO_KERNEL), como um console de manutenção. A senha inicial do root é `root` (ou a informada em `--root-password` / `format --root-password`). Para trabalhar como usuário comum: `login --user <nome>`.
 
@@ -90,6 +103,19 @@ Dentro do shell, `help` lista os comandos e a tecla Tab completa comandos e cami
 | `exec <arquivo>` | executa um roteiro guardado no sistema (exige r e x; antivírus em tempo real) |
 | `audit_log [--tail N]` | log de auditoria `/var/log/seguranca.log` (root e grupo `admin`) |
 | `sec_trace [on\|off]` | mostra cada verificação de ACL feita pelos comandos |
+| `create_process --name N --size 10KB [--type normal\|critical] [--program /bin/x]` | cria processo: **crítico** 🔒 = contíguo na área reservada; **normal** = paginado (`--program`: código vindo de um executável) |
+| `terminate_process --name N`, `ps` | encerrar (dono ou root) / listar processos e a memória de cada um |
+| `memory_status [--reserved \| --virtual \| --swap]` | mapa da RAM, ocupação, fragmentação interna e externa, swap, EAT |
+| `memory_compact --reserved` 🔒 | compactar a área reservada (realoca os blocos contíguos) |
+| `translate_address --process P --page N [--offset O] \| --address A` | tradução página lógica → moldura física (ou base + deslocamento) |
+| `execute_step --process P --instruction "LOAD_DATA Página 2"` | referência à memória: `LOAD_DATA`, `STORE_DATA <end> 'valor'`, `FETCH` |
+| `access_pages --process P --pages "0 1 2 0 3" [--write]` | cadeia de referências num processo real (`0-7` = intervalo) |
+| `page_table --process P` | tabela de páginas: moldura, bits V/R/M, proteção, origem, slot do swap |
+| `page_simulate [--alg A \| --all] [--frames 3,4] r1 r2 ...` | simula FIFO, LRU, Segunda Chance e Ótimo numa cadeia de referências |
+| `mem_policy [fifo\|lru\|clock]`, `mem_fit [first\|best\|worst]` | consulta/troca (🔒) a substituição de páginas e a estratégia contígua |
+| `mem_report [--every N \| off]` | relatório de ocupação e fragmentação (periódico a cada N ms do relógio) |
+| `swapon [--size 64KB] [--file F]` 🔒, `swapoff` 🔒 | criar/ativar e desativar o arquivo de swap |
+| `reboot [--reserved R] [--virtual V] [--page-size P] [--kernel-size K]` 🔒 | reiniciar (a RAM é volátil; os discos ficam) |
 | `pwd`, `cd [caminho]`, `ls [-l] [caminho]`, `tree [caminho]` | navegação |
 | `mkdir [-p] <dir>...` | criar diretório(s) |
 | `create <arq> [--size 10KB \| --content "texto"] [-e] [--key K]` | criar arquivo (`-e` interpreta `\n`; `--key` já grava cifrado) |
@@ -110,7 +136,7 @@ Dentro do shell, `help` lista os comandos e a tecla Tab completa comandos e cami
 | `raid_test <arq> [--disk N]` | teste de falha: derruba um disco e lê o arquivo por reconstrução |
 | `raid_fail <N>`, `raid_replace <N>`, `raid_check`, `raid_test` 🔒 | falhar disco, substituir e reconstruir, verificar paridade |
 | `ssd_status [N]` | páginas, coleta de lixo e desgaste do SSD |
-| `format [--alloc E] [--block-size B] [--blocks N] [--raid R] [--disks N] [--disk-type hdd\|ssd] [--bpt N] [--wl on\|off] [--sched A] [--root-password P] [-y]` 🔒 | montar hardware novo, formatar e instalar o sistema base |
+| `format [--alloc E] [--block-size B] [--blocks N] [--raid R] [--disks N] [--disk-type hdd\|ssd] [--bpt N] [--wl on\|off] [--sched A] [--reserved R] [--virtual V] [--page-size P] [--kernel-size K] [--root-password P] [-y]` 🔒 | montar hardware novo, formatar e instalar o sistema base |
 | `repeat <N> <comando>`, `source <roteiro>` | repetir um comando, executar um roteiro |
 
 ---
@@ -258,6 +284,70 @@ Só a biblioteca padrão do Python é usada (não há AES nela); a construção 
 - **Antivírus em tempo real**: `exec` verifica as assinaturas antes de executar um roteiro.
 - **`block_tamper`** simula o ataque: grava direto no disco sem passar pelo sistema de arquivos. Com `--physical` altera só um disco físico (a redundância do RAID ainda tem a cópia boa); sem ela, grava pelo volume (o RAID também é atualizado e não sobra cópia boa).
 
+## Etapa 4 — Gerência de Memória
+
+### Modelo híbrido
+
+```
+ 0x000000 ┌───────────────────────────────┐
+          │ Núcleo Base do SO (1 MB)       │  área RESERVADA (4 MB)
+          │ processos críticos             │  alocação contígua, sem paginação
+          │ (drivers do kernel...)         │  registros base/limite
+ 0x400000 ├───────────────────────────────┤
+          │ moldura 0 | moldura 1 | ...    │  área DINÂMICA (128 KB = 32 molduras de 4 KB)
+          │                                │  memória virtual paginada dos processos comuns
+          └───────────────────────────────┘
+                     ↕ page faults / swapping
+          /swapfile no sistema de arquivos  (páginas modificadas expulsas da RAM)
+          executáveis no sistema de arquivos (páginas de código)
+```
+
+`create_process --type critical` (só em MODO_KERNEL) carrega o processo **inteiro e contíguo** na área reservada. `create_process --type normal` gera só a **tabela de páginas**: nenhuma moldura é alocada até a página ser usada (**paginação por demanda**). Os tamanhos são configuráveis (`--reserved`, `--kernel-size`, `--virtual`, `--page-size`).
+
+### Área reservada: alocação contígua, fragmentação externa e compactação
+
+- Partições variáveis com escolha da lacuna por **first-fit**, **best-fit** ou **worst-fit** (`mem_fit`).
+- Tradução por **registros base/limite**: físico = base + deslocamento; deslocamento ≥ limite é violação e encerra o processo.
+- `memory_status --reserved` mostra o mapa do Exemplo 4.1 e o **diagnóstico de fragmentação externa**: memória livre, maior bloco contíguo, número de fragmentos, índice (1 − maior bloco / livre) e um pedido que falharia mesmo havendo espaço total.
+- `memory_compact --reserved` **realoca** os blocos ocupados para o início da área: o conteúdo é copiado de fato na RAM (o SHA-256 de cada região é conferido antes e depois), só o registro base muda, e as lacunas se juntam num único bloco livre.
+
+### Memória virtual: paginação, tradução e page faults
+
+- Endereço lógico = (página, deslocamento); **físico = início da RAM dinâmica + moldura × tamanho da página + deslocamento** (`translate_address`).
+- Cada entrada da tabela de páginas tem os bits **V** (presente), **R** (referenciada) e **M** (modificada), a **proteção** da página (código `r-x`, dados `rw-`) e o slot do swap.
+- **Fragmentação interna**: a última página de cada segmento fica subutilizada (10 KB em páginas de 4 KB = 3 páginas, 2048 B desperdiçados). A criação do processo e o `memory_status --virtual` listam as páginas subutilizadas e o total.
+- **Page fault** (`execute_step`, `access_pages`): a página ausente vem de onde está o seu conteúdo:
+  - página de **código** → lida do **executável** no sistema de arquivos (`--program`);
+  - página de dados nunca usada → moldura preenchida com zeros (**demand-zero**, sem E/S);
+  - página expulsa antes → lida do **swap**.
+- **RAM cheia**: o algoritmo de substituição escolhe a vítima e mostra o porquê. Vítima **modificada (M=1)** é gravada no swap; vítima **limpa** é descartada sem E/S, pois a cópia no swap ou no executável ainda vale. Sem swap, só páginas limpas podem sair; se todas forem modificadas, a alocação falha com "memória esgotada".
+- **Proteção de memória**: acesso fora do espaço de endereçamento ou escrita em página `r-x` gera uma interrupção (trap) e o processo é encerrado (SIGSEGV), com registro no log de segurança. As molduras são zeradas antes de serem reaproveitadas por outro processo.
+
+### Substituição de páginas
+
+| Algoritmo | Critério |
+|---|---|
+| FIFO | expulsa a página que está há mais tempo na RAM |
+| LRU | expulsa a página usada há mais tempo (pelo instante do último acesso no relógio do sistema) |
+| Segunda Chance (relógio) | ponteiro circular sobre as molduras: R=1 ganha outra chance (R←0); a primeira com R=0 sai. O relógio zera os bits R a cada 20 ms, como numa interrupção periódica |
+| Ótimo (OPT) | expulsa a que demorará mais a ser usada; só no simulador, por exigir conhecer o futuro |
+
+A troca é global (a vítima pode ser de outro processo) e o algoritmo é escolhido com `mem_policy`. O `page_simulate` roda os mesmos algoritmos numa cadeia de referências. Na cadeia clássica do livro-texto com 3 molduras (`7 0 1 2 0 3 0 4 2 3 0 3 2 1 2 0 1 7 0 1`) dá **FIFO 15, LRU 12 e OPT 9 faltas**, e com `--frames 3,4` mostra a **anomalia de Belady** do FIFO (9 → 10 faltas com mais memória).
+
+O relógio do sistema avança 1 ms por referência à memória. Ele é a base do LRU ("não é usada há 45 ms") e do relatório periódico (`mem_report --every N`). O `memory_status` também mostra a taxa de faltas e o **tempo efetivo de acesso**: EAT = (1 − p) × 100 ns + p × 8 ms no HDD (0,1 ms no SSD).
+
+### Integração com as etapas anteriores
+
+- **Etapa 1**: o swap é um arquivo (`/swapfile`, criado pelo `swapon`). Seus blocos são alocados pela estratégia do sistema de arquivos e o mapa slot → blocos é consultado a cada acesso, então até o `defrag` pode movê-los. O slot 0 guarda um cabeçalho com assinatura, como o do `mkswap`. A ativação fica registrada em `/etc/fstab` e é refeita no boot. Os executáveis também são arquivos, e suas páginas de código são lidas bloco a bloco.
+- **Etapa 2**: cada page fault que lê do executável ou do swap, e cada página gravada no swap, vira requisição na fila de E/S. Ela é escalonada pelo braço do HDD (`io_trace`), espalhada pelo RAID (com auto-correção pelo espelho/paridade) ou gravada fora do lugar no SSD.
+- **Etapa 3**:
+  - processos críticos, compactação, swap e reboot exigem MODO_KERNEL;
+  - cada processo tem dono, e só o dono ou o root pode inspecioná-lo ou encerrá-lo;
+  - o carregador confere `r+x` no executável (ACL) e passa o arquivo pelo antivírus em tempo real;
+  - o swap é `600 root:root`, e suas páginas são **cifradas com uma chave efêmera** (gerada no boot, mantida só na RAM) e autenticadas com HMAC. No disco só há texto cifrado, e após desligar o conteúdo é ilegível;
+  - os blocos do swap entram no registro de integridade; o antivírus os confere sem procurar assinaturas no texto cifrado;
+  - o swap ativo e o executável de um processo em execução não podem ser alterados nem apagados (texto ocupado).
+
 ---
 
 ## Estrutura do código
@@ -266,7 +356,9 @@ Só a biblioteca padrão do Python é usada (não há AES nela); a construção 
 main.py                     ponto de entrada (argumentos, abre/cria a imagem)
 simos/shell.py              shell interativo (sessão, comandos, ajuda, roteiros)
 simos/cli.py                parser de argumentos e leitura de senha
-simos/kernel.py             monta hardware + volume + E/S + sistema de arquivos + segurança; imagem da máquina
+simos/kernel.py             monta hardware + volume + E/S + FS + segurança + memória; processos; imagem da máquina
+simos/clock.py              relógio do sistema (1 ms por referência à memória)
+simos/proc/process.py       PCB e tabela de processos
 simos/fs/layout.py          formato em disco: superbloco, i-nodes, bitmap, FAT, região de integridade
 simos/fs/integrity.py       registro oficial (SHA-256 por bloco), verificação na leitura e auto-correção
 simos/fs/filesystem.py      árvore, caminhos, CRUD, transações, montagem e compactação
@@ -288,6 +380,14 @@ simos/security/antivirus.py integridade dos blocos, assinaturas e quarentena
 simos/security/install.py   instalação do sistema base na formatação
 simos/security/commands.py  comandos de segurança do shell
 simos/security/render.py    painel de ACL, relatório do antivírus, matriz de acesso, dump
+simos/hw/ram.py             RAM física simulada (vetor de bytes endereçável)
+simos/mem/contiguous.py     área reservada: first/best/worst-fit, fragmentação externa, compactação
+simos/mem/paging.py         tabela de páginas (bits V/R/M, proteção, origem do conteúdo)
+simos/mem/replacement.py    FIFO, LRU, Segunda Chance e simulador (com Ótimo)
+simos/mem/swap.py           arquivo de swap: slots, cabeçalho, páginas cifradas com chave efêmera
+simos/mem/manager.py        gerência de memória: tradução, page faults, substituição, swapping, relatórios
+simos/mem/commands.py       comandos de processos e memória do shell
+simos/mem/render.py         mapas da RAM, tabelas de páginas, acessos e simulações
 demos/                      roteiros de demonstração
 tests/                      testes automatizados
 ```

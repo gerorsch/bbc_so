@@ -97,6 +97,8 @@ def render_scan(report: ScanReport, verbose: bool = False) -> Group:
             line.append("[OK - Íntegro]" if r.kind != "arquivo" else "[OK]", style="green")
         if r.quarantined:
             details.append(f"  Ação: movido para {r.quarantined} (permissões 000)")
+        elif r.quarantine_error:
+            details.append(f"  Ação: quarentena impossível — {r.quarantine_error}")
         elif r.signatures and r.path.startswith(QUARANTINE_DIR + "/"):
             details.append("  (já está em quarentena)")
         parts.append(line)

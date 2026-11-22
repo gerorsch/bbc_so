@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from .allocation import Allocator, FATAllocator, IndexedAllocator, make_allocator, strategy_key
 from .errors import (
     AlreadyExistsError,
+    BusyError,
     CorruptImageError,
     DirNotEmptyError,
     FSError,
@@ -54,6 +55,9 @@ class FileSystem:
         self.inodes: dict[int, Inode] = {}
         self._meta_cache: dict[int, bytes] = {}  # último conteúdo gravado de cada bloco de metadados
         self._tx_depth = 0
+        # Arquivos em uso pelo kernel (só em memória): i-node -> motivo. Não podem ser
+        # alterados, renomeados nem apagados (como o ETXTBSY do Unix e o swapfile ativo).
+        self.busy: dict[int, str] = {}
 
     @property
     def block_size(self) -> int:
@@ -382,6 +386,10 @@ class FileSystem:
             raise IsADirError(f"'{path}' é um diretório")
         return node
 
+    def check_busy(self, node: Inode) -> None:
+        if node.id in self.busy:
+            raise BusyError(f"'{self.path_of(node)}' está em uso: {self.busy[node.id]}")
+
     def read(self, path: str, cwd: int = ROOT_ID) -> bytes:
         return self._read_content(self._file(path, cwd))
 
@@ -389,6 +397,7 @@ class FileSystem:
         """Sobrescreve todo o conteúdo do arquivo (pode crescer ou encolher)."""
         with self.transaction():
             f = self._file(path, cwd)
+            self.check_busy(f)
             self._write_content(f, data)
             return f
 
@@ -410,6 +419,7 @@ class FileSystem:
     def append(self, path: str, data: bytes, cwd: int = ROOT_ID) -> Inode:
         with self.transaction():
             f = self._file(path, cwd)
+            self.check_busy(f)
             self._write_content(f, self._read_content(f) + data)
             return f
 
@@ -419,6 +429,8 @@ class FileSystem:
             node = self.resolve(src, cwd)
             if node.id == ROOT_ID:
                 raise FSError("não é possível mover o diretório raiz")
+            for n in self.walk(node):
+                self.check_busy(n)
             try:
                 target = self.resolve(dst, cwd)
             except NotFoundError:
@@ -449,6 +461,8 @@ class FileSystem:
             if node.is_dir and not recursive:
                 raise IsADirError(f"'{path}' é um diretório (use rmdir ou rm -r)")
             doomed = list(self.walk(node))
+            for n in doomed:
+                self.check_busy(n)
             self._unlink(node)
             for inode in reversed(doomed):
                 self._destroy(inode)

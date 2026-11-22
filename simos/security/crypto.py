@@ -59,13 +59,17 @@ def _derive(key: str, salt: bytes, iterations: int) -> tuple[bytes, bytes]:
     return material[:32], material[32:]  # chave de cifra, chave de autenticação
 
 
-def _keystream_xor(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
-    out = bytearray(len(data))
-    for block in range(0, len(data), 32):
-        ks = hashlib.sha256(enc_key + nonce + struct.pack(">Q", block // 32)).digest()
-        chunk = data[block:block + 32]
-        out[block:block + len(chunk)] = bytes(a ^ b for a, b in zip(chunk, ks))
-    return bytes(out)
+def stream_xor(enc_key: bytes, nonce: bytes, data: bytes) -> bytes:
+    """Cifra de fluxo: data XOR keystream, com keystream = SHA-256(chave ‖ nonce ‖ contador)."""
+    if not data:
+        return b""
+    prefix = enc_key + nonce
+    ks = b"".join(hashlib.sha256(prefix + struct.pack(">Q", i)).digest() for i in range(-(-len(data) // 32)))
+    n = len(data)
+    return (int.from_bytes(data, "little") ^ int.from_bytes(ks[:n], "little")).to_bytes(n, "little")
+
+
+_keystream_xor = stream_xor
 
 
 def is_encrypted_blob(data: bytes) -> bool:

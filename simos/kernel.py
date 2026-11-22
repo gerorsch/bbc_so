@@ -5,13 +5,20 @@
      ├── volume (disco único ou RAID)        simos/io/volume.py
      ├── gerente de E/S (fila + escalonador) simos/io/manager.py
      ├── sistema de arquivos                 simos/fs
-     └── segurança                           simos/security
-           contas (/etc/passwd...), monitor de referência (ACL), auditoria, antivírus
+     ├── segurança                           simos/security
+     │     contas (/etc/passwd...), monitor de referência (ACL), auditoria, antivírus
+     ├── RAM física + gerência de memória    simos/hw/ram.py, simos/mem
+     │     área reservada contígua, paginação por demanda, swap e substituição
+     └── tabela de processos e relógio       simos/proc, simos/clock.py
 
 A imagem salva em arquivo contém o estado de cada disco físico (geometria,
 posição da cabeça, FTL do SSD, falhas) e o conteúdo bruto de cada um. O sistema
 de arquivos não é salvo à parte: ele está dentro dos blocos dos discos e é
 remontado (superbloco → bitmap → i-nodes → diretórios) ao carregar a imagem.
+
+A RAM é volátil: processos e memória não vão para a imagem. Cada carga da imagem
+é um boot — o núcleo é carregado na área reservada e o swap listado em /etc/fstab
+é reativado (vazio).
 """
 
 import json
@@ -19,8 +26,10 @@ import os
 import struct
 from dataclasses import asdict, dataclass
 
+from .clock import Clock
 from .fs.errors import CorruptImageError, FSError
 from .fs.filesystem import FileSystem
+from .fs.units import fmt_size
 from .hw.base import PhysicalDisk
 from .hw.hdd import HDD
 from .hw.ssd import SSD
@@ -28,6 +37,10 @@ from .io.log import IOLog
 from .io.manager import IOManager
 from .io.scheduler import ALGORITHMS
 from .io.volume import RAIDVolume, make_volume
+from .mem.contiguous import normalize_fit
+from .mem.manager import MemoryManager
+from .mem.replacement import normalize as normalize_policy
+from .proc.process import CRITICAL, KERNEL, KIND_ALIASES, Process, ProcessError, ProcessTable
 from .security.accounts import Accounts
 from .security.antivirus import Antivirus
 from .security.audit import AuditLog
@@ -38,6 +51,8 @@ IMAGE_MAGIC = b"SIMOSIMG"
 IMAGE_VERSION = 1
 MIN_BLOCK_SIZE, MAX_BLOCK_SIZE = 512, 64 * 1024
 MAX_DISKS = 8
+KB, MB = 1024, 1024 * 1024
+MIN_PAGE, MAX_PAGE = 512, 64 * 1024
 
 
 @dataclass
@@ -49,6 +64,15 @@ class HardwareConfig:
     raid: str | None = None  # None | "0" | "1" | "4" | "5"
     blocks_per_track: int = 1  # HDD
     wear_leveling: bool = True  # SSD
+    # Memória (Etapa 4)
+    ram_reserved: int = 4 * MB  # área reservada (núcleo + processos críticos, contígua)
+    ram_kernel: int = 1 * MB  # núcleo base do SO, no início da área reservada
+    ram_virtual: int = 128 * KB  # área dinâmica (molduras da memória virtual)
+    page_size: int = 4 * KB
+
+    @property
+    def frames(self) -> int:
+        return self.ram_virtual // self.page_size
 
     def validate(self) -> None:
         bs = self.block_size
@@ -71,6 +95,22 @@ class HardwareConfig:
                 raise FSError(f"RAID {self.raid} exige ao menos {need} discos")
         if not 1 <= self.blocks_per_track <= self.blocks:
             raise FSError("blocos por trilha deve estar entre 1 e o número de blocos do disco")
+        self.validate_memory()
+
+    def validate_memory(self) -> None:
+        ps = self.page_size
+        if ps & (ps - 1) or not MIN_PAGE <= ps <= MAX_PAGE:
+            raise FSError(f"tamanho de página inválido ({ps} B): use uma potência de 2 entre {MIN_PAGE} B e "
+                          f"{MAX_PAGE // KB} KB")
+        if self.ram_virtual % ps or not 4 <= self.ram_virtual // ps <= 4096:
+            raise FSError(f"RAM dinâmica inválida ({fmt_size(self.ram_virtual)}): use um múltiplo da página "
+                          f"({fmt_size(ps)}) com 4 a 4096 molduras")
+        if self.ram_reserved % KB or not 64 * KB <= self.ram_reserved <= 64 * MB:
+            raise FSError(f"área reservada inválida ({fmt_size(self.ram_reserved)}): use de 64 KB a 64 MB, "
+                          "em KB inteiros")
+        if self.ram_kernel % KB or not 4 * KB <= self.ram_kernel < self.ram_reserved:
+            raise FSError(f"núcleo base inválido ({fmt_size(self.ram_kernel)}): de 4 KB até menos que a área "
+                          f"reservada ({fmt_size(self.ram_reserved)})")
 
     def new_disk(self, index: int) -> PhysicalDisk:
         if self.disk_type == "ssd":
@@ -93,6 +133,10 @@ class Kernel:
         self.audit: AuditLog | None = None
         self.monitor: ReferenceMonitor | None = None
         self.antivirus: Antivirus | None = None
+        self.clock = Clock()
+        self.procs = ProcessTable()
+        self.memory: MemoryManager | None = None
+        self.boot_log: list[str] = []
 
     # ================================================================ criação
     @classmethod
@@ -105,10 +149,14 @@ class Kernel:
         if install:
             install_base_system(k.fs, root_password)
         k._attach_security()
+        k.boot()
         return k
 
-    def mount(self) -> None:
-        """Monta o sistema de arquivos do volume; as leituras da montagem não entram no relatório."""
+    def mount(self, mem_settings: dict | None = None, boot: bool = True) -> None:
+        """Monta o sistema de arquivos e dá o boot; as leituras da montagem não entram no relatório.
+
+        Com boot=False (remontagem depois de reconstruir um disco) a memória e os processos ficam.
+        """
         try:
             self.fs = FileSystem.mount(self.volume)
             self.fs_error = ""
@@ -116,7 +164,21 @@ class Kernel:
         except FSError as e:
             self.fs = None
             self.fs_error = f"sistema de arquivos indisponível: {e}"
+        if boot or self.memory is None:
+            self.boot(**(mem_settings or {}))
+        else:
+            self.memory.fs = self.fs
         self.log.drain()
+
+    def boot(self, policy: str = "lru", fit: str = "first") -> None:
+        """Liga a RAM: núcleo na área reservada, tabela de processos vazia, swap do /etc/fstab."""
+        self.clock = Clock()
+        self.procs = ProcessTable()
+        self.memory = MemoryManager(self.config, self.clock, self.procs, self.fs, policy, fit)
+        base = Process(0, "Núcleo Base do SO", KERNEL, 0, "root", self.config.ram_kernel, 0, state="residente")
+        self.procs.procs[0] = base
+        self.memory.load_kernel(base)
+        self.boot_log = self.memory.boot_swap() if self.fs is not None else []
 
     def _attach_security(self) -> None:
         self.accounts = Accounts(self.fs)
@@ -133,6 +195,55 @@ class Kernel:
         for msg in alerts:
             self.audit.record("INTEGRIDADE", msg)
         return alerts
+
+    # ================================================================ processos (Etapa 4)
+    def spawn(self, name: str, kind: str, size: int, cred, program: tuple[int, str, int] | None = None) -> Process:
+        """Cria o processo e sua memória: crítico → área reservada; normal → tabela de páginas."""
+        kind = KIND_ALIASES.get(kind.lower())
+        if kind is None:
+            raise ProcessError("tipo de processo inválido (use critical ou normal)")
+        if kind == CRITICAL and program is not None:
+            raise ProcessError("processos críticos não usam --program: são carregados inteiros na área reservada")
+        total = size + (program[2] if program else 0)
+        before = self.procs.next_pid
+        proc = self.procs.new(name, kind, cred.uid, cred.name, total, self.clock.now,
+                              program[1] if program else None)
+        try:
+            if kind == CRITICAL:
+                self.memory.create_critical(proc, size)
+            else:
+                self.memory.create_paged(proc, size, program)
+        except BaseException:
+            self.procs.remove(proc.pid)
+            self.procs.next_pid = before
+            raise
+        if kind == CRITICAL and self.audit is not None:
+            r = proc.region
+            self.audit.record("PROCESSO", f"processo crítico {proc.label} criado por {cred.label} na área "
+                                          f"reservada [0x{r.start:06X}, 0x{r.end:06X})")
+        return proc
+
+    def kill(self, proc: Process, reason: str | None = None) -> dict:
+        if proc.kind == KERNEL:
+            raise ProcessError("o núcleo base do SO não pode ser encerrado")
+        freed = self.memory.release(proc)
+        self.procs.remove(proc.pid)
+        proc.state = "encerrado"
+        if reason and self.audit is not None:
+            self.audit.record("PROCESSO", f"{proc.label} de {proc.user} encerrado: {reason}")
+        return freed
+
+    def access(self, proc: Process, vaddr: int, op: str = "r", data: bytes | None = None):
+        """Referência à memória feita pelo processo; violação (SIGSEGV) encerra o processo."""
+        result = self.memory.access(proc, vaddr, op, data)
+        if result.violation:
+            self.kill(proc, f"SIGSEGV — {result.violation}")
+            result.killed = True
+        return result
+
+    def mem_settings(self) -> dict:
+        m = self.memory
+        return {"policy": m.policy.key, "fit": m.fit} if m else {}
 
     @property
     def io_label(self) -> str:
@@ -153,7 +264,7 @@ class Kernel:
         self.disks[index] = new
         self.io.disks = self.disks
         if self.fs is None:
-            self.mount()
+            self.mount(boot=False)
         return rebuilt
 
     # ================================================================ imagem em arquivo
@@ -162,6 +273,7 @@ class Kernel:
             "version": IMAGE_VERSION,
             "config": asdict(self.config),
             "sched": self.io.algorithm,
+            "mem": self.mem_settings(),
             "disks": [d.state() for d in self.disks],
         }
         raw_header = json.dumps(header).encode()
@@ -195,5 +307,10 @@ class Kernel:
             disks.append(kind.from_state(i, st, raw[offset:offset + size]))
             offset += size
         k = cls(config, disks, header["sched"])
-        k.mount()
+        mem = header.get("mem") or {}
+        try:
+            settings = {"policy": normalize_policy(mem.get("policy", "lru")), "fit": normalize_fit(mem.get("fit", "first"))}
+        except ValueError:
+            settings = {}
+        k.mount(settings)
         return k
