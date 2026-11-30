@@ -1,0 +1,30 @@
+# Etapa 5 — Processos com perfil de E/S, execução com referências à memória, syscalls e mutex
+# RAM dinâmica pequena (16 molduras) para as referências da CPU provocarem page faults e LRU
+format --alloc indexed --block-size 4KB --blocks 64 --raid none --disk-type hdd --virtual 64KB -y
+io_trace off
+swapon --size 64KB
+create_process --name Servico_Cache --size 48KB
+
+# Exemplo 5.1: criação com burst, prioridade e syscalls agendadas (instante fixo ou evento aleatório)
+create_process --name "App_Web" --burst 8ms --priority 1 --syscall "read_disk at 3ms (duration: 4ms)" --refs "2 7 4 1 0 3 5 6"
+create_process --name "App_Render" --burst 5ms --priority 2 --syscall "random" --threads 2 --critical "Buffer_Video at 0ms for 3ms"
+ps
+
+# Preparação: páginas já usadas antes (o cache ocupa o resto da RAM)
+access_pages --process App_Render --pages 1 0 --write
+access_pages --process App_Web --pages 2 7 --write
+access_pages --process Servico_Cache --pages 0-11 --write
+
+# Exemplo 5.2: cada instrução da CPU referencia uma página; o LRU é atualizado a cada acesso
+run_simulation --process App_Web --steps 3
+
+# Exemplo 5.3: a syscall agendada bloqueia o App_Web; as threads do App_Render disputam o mutex
+run_simulation --steps 5
+sched_status
+mutex_status
+proc_info --process App_Render
+
+# Exemplo 5.4 (continuação): chega um novo processo e o escalonador roda tudo até o fim
+create_process --name "App_Batch" --burst 4ms --priority 1
+schedule --algorithm Priority_RR --quantum 2ms
+ps

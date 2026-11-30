@@ -1,0 +1,32 @@
+# Etapa 5 — Concorrência e integração: mutex entre threads, deadlock, syscalls de E/S reais e segurança
+format --alloc indexed --block-size 4KB --blocks 64 --raid 1 --disks 2 --disk-type hdd -y
+io_trace off
+useradd carlos --password "carlos123"
+mkdir /dados
+create /dados/vendas.csv --size 6KB
+
+# Três threads do mesmo processo disputam a mesma região crítica; um driver crítico (área reservada) interrompe
+create_process --name Servidor --burst 6ms --priority 1 --threads 3 --critical "Fila_Pedidos at 1ms for 3ms"
+create_process --name Kernel_IRQ --type critical --size 64KB --burst 2ms --arrival 5ms
+schedule --algorithm Priority_RR --quantum 2ms
+mutex_status
+
+# Deadlock: dois processos travam os mesmos mutexes em ordem inversa (espera circular)
+create_process --name Banco_A --burst 6ms --priority 1 --critical "Conta_X at 0ms for 4ms; Conta_Y at 2ms for 1ms"
+create_process --name Banco_B --burst 6ms --priority 2 --critical "Conta_Y at 0ms for 4ms; Conta_X at 2ms for 1ms"
+schedule --algorithm rr --quantum 1ms
+ps
+schedule --algorithm Priority_RR --quantum 2ms
+
+# Syscalls de E/S reais: leem/gravam arquivos com as credenciais do dono (ACL) e viram E/S no RAID 1
+login --user carlos --password "carlos123"
+create_process --name Relatorio --burst 5ms --priority 2 --syscall "read_disk /dados/vendas.csv at 1ms (duration: 3ms); write_disk /home/carlos/saida.log at 3ms (duration: 2ms)"
+create_process --name Espiao --burst 4ms --priority 2 --syscall "read_disk /etc/shadow at 1ms (duration: 3ms)"
+create_process --name Bugado --burst 4ms --priority 2 --size 8KB --refs "0 1 5"
+schedule --algorithm fcfs
+io_trace resumo
+schedule
+io_trace off
+cat /home/carlos/saida.log
+login --user root --password "root"
+audit_log --tail 4

@@ -27,6 +27,7 @@ from .io.scheduler import ALGORITHMS, normalize, schedule
 from .kernel import HardwareConfig, Kernel
 from .mem import render as mem_render
 from .mem.commands import MemoryCommands
+from .proc.commands import ProcessCommands
 from .security import render as sec_render
 from .security.acl import R, X, AccessDenied, Credentials, PrivilegeError
 from .security.commands import SecurityCommands
@@ -68,6 +69,17 @@ HELP = [
         ("exec <arquivo>", "executa um roteiro guardado no sistema (exige r e x; antivírus em tempo real)"),
         ("audit_log [--tail N]", "log de auditoria /var/log/seguranca.log (root e grupo admin)"),
         ("sec_trace [on|off]", "mostra cada verificação de ACL feita pelos comandos"),
+    ]),
+    ("Processos e escalonamento (Etapa 5)", [
+        ('create_process --name N --burst 8ms --priority 1 [--syscall "read_disk at 3ms (duration: 4ms)" | "random"]',
+         "processo escalonável (NOVO → PRONTO); várias syscalls separadas por ';'"),
+        ('   [--threads 2] [--critical "Buffer_Video at 1ms for 2ms"] [--arrival 5ms] [--refs "2 7 4"]',
+         "threads, região crítica com mutex, chegada, cadeia de páginas"),
+        ("run_simulation [--steps N] [--process P]", "executa N ms da CPU mostrando cada instrução e a RAM"),
+        ("schedule [--algorithm Priority_RR|priority|rr|fcfs|sjf|srtf] [--quantum 2ms] [--aging N] [--steps N]",
+         "roda até o fim: linha do tempo, Gantt e métricas (trocar a política 🔒)"),
+        ("metrics | sched_status | mutex_status | proc_info --process P", "WT, TAT, trocas de contexto / filas"),
+        ("sched_compare [--quantum Q]", "mesma carga com todos os algoritmos (FCFS, SJF, SRTF, RR...)"),
     ]),
     ("Processos e memória (Etapa 4)", [
         ("create_process --name N --size 10KB [--type normal|critical 🔒] [--program /bin/x]",
@@ -125,7 +137,7 @@ HELP = [
 ]
 
 
-class Shell(SecurityCommands, MemoryCommands, cmd.Cmd):
+class Shell(SecurityCommands, MemoryCommands, ProcessCommands, cmd.Cmd):
     def __init__(self, kernel: Kernel, image_path: str, console: Console, interactive: bool = True):
         super().__init__()
         self.kernel = kernel

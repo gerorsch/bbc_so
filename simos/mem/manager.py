@@ -79,6 +79,7 @@ class AccessResult:
     ram_full: bool = False
     source: str | None = None  # zero-fill | arquivo | swap
     victim: tuple | None = None  # (processo, página, moldura, "swap" | "descartada")
+    victim_age: int | None = None  # há quantos ms a vítima não era usada
     data: bytes | None = None
     violation: str | None = None  # falha de segmentação / proteção
     killed: bool = False
@@ -365,6 +366,7 @@ class MemoryManager:
         e.present, e.frame, e.referenced, e.dirty = False, None, False, False
         self.frames[frame] = None
         r.victim = (proc, e.page, frame, action)
+        r.victim_age = self.clock.now - e.last_access if e.last_access is not None else None
 
     def _load(self, proc: Process, e: PageEntry, frame: int, r: AccessResult, now: int) -> None:
         if e.swap_slot is not None and self.swap is not None and e.swap_slot in self.swap.meta:

@@ -368,16 +368,21 @@ def render_mem_report(mm: MemoryManager) -> Text:
 def render_ps(kernel) -> Group:
     table = Table(box=box.SIMPLE_HEAD, pad_edge=False, title=f"[PROCESSOS] relógio: {kernel.clock.now} ms",
                   title_justify="left", title_style="bold")
-    for col in ("PID", "nome", "dono", "tamanho", "memória", "faltas"):
-        table.add_column(col, justify="right" if col in ("PID", "tamanho", "faltas") else "left", no_wrap=True)
+    for col in ("PID", "nome", "dono", "estado", "memória", "faltas"):
+        table.add_column(col, justify="right" if col in ("PID", "faltas") else "left", no_wrap=True)
     for p in kernel.procs:
         if p.region is not None:
             kind = "núcleo" if p.kind == KERNEL else "crítico"
             where = Text(f"{kind}: {fmt_mb(p.region.start)[:-3]}–{fmt_mb(p.region.end)}", style="red")
-        else:
+        elif p.space is not None:
             sp = p.space
             where = Text(f"{len(sp.pages)} pág, {len(sp.resident())} RAM, {len(sp.swapped())} swap")
-        table.add_row(str(p.pid), Text(p.name, style=color_of(p.pid, p.kind)), p.user, fmt_kb(p.size), where,
+        else:
+            where = Text("liberada (terminou)", style="grey50")
+        state = Text(p.state.upper() if p.state not in ("pronto", "residente") else p.state,
+                     style={"EXECUTANDO": "bold yellow", "BLOQUEADO": "bold red", "PRONTO": "green",
+                            "CONCLUÍDO": "grey62", "ENCERRADO": "red", "NOVO": "cyan"}.get(p.state, ""))
+        table.add_row(str(p.pid), Text(p.name, style=color_of(p.pid, p.kind)), p.user, state, where,
                       f"{p.stats['faults']}/{p.stats['refs']}")
     return Group(table, Text("memória: crítico/núcleo = região contígua da área reservada | pág = páginas "
                              "(paginada) | faltas = page faults / referências", style="grey42"))

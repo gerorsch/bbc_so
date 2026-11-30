@@ -15,7 +15,7 @@ Simulador de sistema operacional modular, desenvolvido em etapas. Cada etapa usa
 | 2 | Entrada/Saída: fila e escalonamento do braço do disco, SSD (FTL e wear leveling) e RAID 0/1/4/5 | ✅ |
 | 3 | Segurança: usuários e grupos, modo usuário × kernel, ACL rwx, criptografia em repouso, integridade e antivírus | ✅ |
 | 4 | Memória: área reservada contígua + memória virtual paginada, page faults, swap, LRU/FIFO/Segunda Chance, fragmentação e compactação | ✅ |
-| 5 | Gerenciamento de processos | — |
+| 5 | Processos: ciclo de vida, threads, syscalls agendadas, mutex e deadlock, escalonador Prioridade + Round-Robin, métricas | ✅ |
 
 ## Arquitetura
 
@@ -24,6 +24,11 @@ Simulador de sistema operacional modular, desenvolvido em etapas. Cada etapa usa
    │
  Kernel ─────────────────────────────────────────────────────────── simos/kernel.py
    │  tabela de processos + relógio do sistema                      simos/proc/, simos/clock.py
+   │
+ Escalonador de CPU (Etapa 5) ──────────────────────────────────── simos/proc/scheduler.py
+   │  threads NOVO → PRONTO → EXECUTANDO → BLOQUEADO → CONCLUÍDO
+   │  filas de prioridade + Round-Robin; syscalls bloqueiam; mutex e deadlock
+   │  cada instrução (1 ms) = 1 referência à memória virtual ↓
    │
  Gerência de memória (Etapa 4) ─────────────────────────────────── simos/mem/
    │  RAM física: área reservada (contígua) + área dinâmica (molduras)  simos/hw/ram.py
@@ -74,6 +79,9 @@ python main.py demos/etapa3_cripto_antivirus.txt  # Exemplo 3.2: criptografia, a
 python main.py demos/etapa4_reservada.txt       # Exemplo 4.1: área reservada, fragmentação externa e compactação
 python main.py demos/etapa4_virtual.txt         # Exemplo 4.2: paginação, fragmentação interna, page fault, LRU e swap
 python main.py demos/etapa4_integracao.txt      # executável no FS, swap cifrado no RAID 5, ACL, antivírus, reboot
+python main.py demos/etapa5_processos.txt       # Exemplos 5.1–5.3: perfil de E/S, páginas na execução, syscall e mutex
+python main.py demos/etapa5_escalonamento.txt   # Exemplo 5.4: Prioridade + RR, métricas, comparação, preempção, aging
+python main.py demos/etapa5_concorrencia.txt    # threads e mutex, deadlock, syscalls com arquivos (ACL), SIGSEGV
 ```
 
 A memória também é configurável numa máquina nova: `python main.py --new --reserved 4MB --kernel-size 1MB --virtual 128KB --page-size 4KB` (ou as mesmas opções em `format` e `reboot`).
@@ -103,6 +111,11 @@ Dentro do shell, `help` lista os comandos e a tecla Tab completa comandos e cami
 | `exec <arquivo>` | executa um roteiro guardado no sistema (exige r e x; antivírus em tempo real) |
 | `audit_log [--tail N]` | log de auditoria `/var/log/seguranca.log` (root e grupo `admin`) |
 | `sec_trace [on\|off]` | mostra cada verificação de ACL feita pelos comandos |
+| `create_process --name N --burst 8ms --priority 1 [--syscall "read_disk at 3ms (duration: 4ms)" \| "random"] [--threads N] [--critical "Mutex at 1ms for 2ms"] [--arrival 5ms] [--refs "2 7 4"]` | processo **escalonável** (Etapa 5): burst de CPU, prioridade (0 = mais alta), syscalls agendadas (várias separadas por `;`; `read_disk`/`write_disk` aceitam um arquivo), threads, região crítica, chegada e cadeia de páginas |
+| `run_simulation [--steps N] [--process P]` | executa N ms da CPU mostrando cada instrução, a página referenciada, page faults, LRU e o resumo das molduras |
+| `schedule [--algorithm Priority_RR\|priority\|priority_np\|rr\|fcfs\|sjf\|srtf] [--quantum 2ms] [--aging N] [--steps N]` | roda até o fim: filas iniciais, linha do tempo, Gantt e métricas (trocar a política 🔒) |
+| `metrics`, `sched_status`, `mutex_status`, `proc_info --process P` | métricas, filas e estados, mutexes, histórico de estados de cada thread |
+| `sched_compare [--quantum Q]` | a mesma carga simulada com todos os algoritmos (AWT, ATT, resposta, trocas) |
 | `create_process --name N --size 10KB [--type normal\|critical] [--program /bin/x]` | cria processo: **crítico** 🔒 = contíguo na área reservada; **normal** = paginado (`--program`: código vindo de um executável) |
 | `terminate_process --name N`, `ps` | encerrar (dono ou root) / listar processos e a memória de cada um |
 | `memory_status [--reserved \| --virtual \| --swap]` | mapa da RAM, ocupação, fragmentação interna e externa, swap, EAT |
@@ -348,6 +361,100 @@ O relógio do sistema avança 1 ms por referência à memória. Ele é a base do
   - os blocos do swap entram no registro de integridade; o antivírus os confere sem procurar assinaturas no texto cifrado;
   - o swap ativo e o executável de um processo em execução não podem ser alterados nem apagados (texto ocupado).
 
+## Etapa 5 — Processos, Escalonamento e Concorrência
+
+### Criação com perfil de E/S e ciclo de vida
+
+`create_process --burst` cria um processo **escalonável**:
+
+```
+create_process --name "App_Web" --burst 8ms --priority 1 --syscall "read_disk at 3ms (duration: 4ms)"
+create_process --name "App_Render" --burst 5ms --priority 2 --syscall "random" --threads 2 --critical "Buffer_Video at 0ms for 3ms"
+```
+
+- **Memória (Etapa 4)**: processo normal → tabela de páginas (32 KB por padrão, alocação por demanda); `--type critical` (🔒) → região contígua na área reservada, prioridade 0 por padrão.
+- **Threads** (modelo 1:1): cada thread é escalonada separadamente, executa o burst e compartilha o espaço de endereçamento do processo. O estado do processo é derivado do estado das threads.
+- **Ciclo de vida**: `NOVO → PRONTO → EXECUTANDO → BLOQUEADO → PRONTO … → CONCLUÍDO`. Toda transição fica registrada com o instante e o motivo (`proc_info`). Com `--arrival` o processo fica NOVO até chegar. Processo encerrado à força fica `ENCERRADO`.
+- **Syscalls**: `"<tipo> [arquivo] at Xms (duration: Yms)"`, com `X` em ms de CPU da thread. Os tipos são `read_disk`, `write_disk`, `net_recv`, `net_send`, `input` e `sleep`. `random` (ou `random(0.3)`) dispara E/S aleatória a cada instrução, com sorteio de semente fixa: a simulação é reproduzível.
+
+### Execução: cada instrução referencia a memória virtual
+
+Um passo do escalonador é **1 ms = 1 instrução = 1 referência à memória**. A página referenciada vem de `--refs` ou de um modelo de **localidade de referência** (75% das vezes perto da última página). O acesso passa pela gerência de memória da Etapa 4:
+
+- tradução, HIT, page fault, substituição (LRU/FIFO/Segunda Chance), swap e bit M;
+- código `r-x` é buscado com permissão de execução e dados são lidos/gravados;
+- referência inválida gera SIGSEGV e o kernel encerra o processo.
+
+`run_simulation` mostra cada passo (Exemplo 5.2):
+
+```
+--- STEP 3 (t=19ms) | Executando PID 101 (App_Web) ---
+CPU lê: Página Lógica 04 -> [PAGE FAULT!]
+Substituição LRU: Página Lógica 01 do PID 102 (não usada há 18ms) removida para o Swap.
+Página Lógica 04 alocada na Moldura 00 (página nova: zerada). | Histórico LRU: Pág 04 atualizada (t=19ms)
+```
+
+Ao final, mostra o resumo das molduras usadas (moldura, processo/página, HIT ou PAGE FAULT, último acesso). Ao terminar, o processo devolve as molduras e o swap.
+
+### Bloqueio automático: syscalls e mutex
+
+- Ao atingir o instante agendado, a thread faz a syscall, passa a **BLOQUEADO** pelo tempo informado e libera a CPU. No fim da E/S, volta a PRONTO.
+- **Syscalls com arquivo** (`read_disk /dados/x.csv at 1ms`): a leitura/gravação é real. Passa pelo monitor de referência com as **credenciais do dono** do processo (Etapa 3) e vira requisições nos discos (Etapa 2). Sem permissão, a syscall retorna **EACCES**, a thread não bloqueia, e a tentativa vai para o log de segurança.
+- **Mutex** (`--critical "Nome at Xms for Yms"`; os nomes são globais, então processos diferentes podem disputar o mesmo mutex):
+  - mutex ocupado → a thread vai para a fila de espera e fica **BLOQUEADA** (sem espera ocupada);
+  - no unlock, o mutex passa direto para a primeira da fila (*hand-off*).
+- **Deadlock**: a cada bloqueio por mutex o kernel percorre o **grafo de espera** (thread → mutex → dono → …). Se houver ciclo, ele é mostrado e quebrado encerrando o processo de menor prioridade, cujos mutexes são liberados.
+
+### Escalonamento combinado: Prioridade + Round-Robin
+
+- Uma fila por nível de prioridade (0 = mais alta). Sempre roda a fila de maior prioridade não vazia.
+- Dentro do mesmo nível, **Round-Robin** com o quantum configurado: ao fim do quantum a thread volta para o fim da sua fila.
+- **Preemptivo**: uma thread de prioridade maior que fica pronta (chegada ou fim de E/S) tira a atual da CPU.
+- **Aging** opcional (`--aging N`): uma thread preterida por N ms sobe um nível, até sair da CPU, e assim não sofre inanição.
+- Para comparação: `priority` (preemptivo, sem RR), `priority_np`, `rr`, `fcfs`, `sjf` e `srtf`. O `sched_compare` roda a mesma carga com todos eles.
+
+No Exemplo 5.4, a linha do tempo do enunciado não é consistente: o App_Web executa 7 ms dos seus 8 de burst e a syscall não acontece aos 3 ms de CPU. O simulador produz a versão coerente da mesma carga (`demos/etapa5_escalonamento.txt`):
+
+```
+[0ms - 2ms]   Executando PID 101 | Quantum 2ms expirou -> Volta p/ Fila P1
+[2ms - 4ms]   Executando PID 103 | Quantum 2ms expirou -> Volta p/ Fila P1
+[4ms - 5ms]   Executando PID 101 | Dispara Syscall -> Estado BLOQUEADO (até t=9ms)
+[5ms - 7ms]   Executando PID 103 | PID 103 CONCLUÍDO! (Fila P1 VAZIA)
+[7ms - 9ms]   Executando PID 102 | Quantum 2ms expirou -> Volta p/ Fila P2
+[9ms] Evento E/S: PID 101 encerra E/S de Disco -> Estado BLOQUEADO -> PRONTO
+[9ms - 11ms]  Executando PID 101 | Quantum 2ms expirou -> Volta p/ Fila P1
+...
+[16ms - 17ms] Executando PID 102 | PID 102 CONCLUÍDO! (Fila P2 VAZIA)
+```
+
+### Métricas
+
+Por thread:
+- **Espera (WT)**: tempo na fila de pronto, igual a TAT − burst − tempo bloqueado;
+- **Turnaround (TAT)**: conclusão − chegada;
+- **Resposta**: 1º despacho − chegada;
+- tempo **bloqueado** e page faults.
+
+Do sistema:
+- médias **AWT**, **ATT** e de resposta;
+- **trocas de contexto**, separando as que trocam de processo (troca a tabela de páginas) das que só trocam de thread;
+- **utilização da CPU** e vazão;
+- preempções, quantum expirado, syscalls, esperas por mutex e deadlocks;
+- **diagrama de Gantt**.
+
+Espera e bloqueio são calculados pelos instantes do histórico de estados, então a conta fecha mesmo quando o relógio avança por outros comandos.
+
+### Integração com as etapas anteriores
+
+- **Etapa 1**: as syscalls `read_disk`/`write_disk` leem e gravam arquivos de verdade.
+- **Etapa 2**: essa E/S entra na fila dos discos e é escalonada pelo braço, pelo RAID ou pelo SSD.
+- **Etapa 3**:
+  - processos críticos e a troca da política da CPU exigem MODO_KERNEL;
+  - as syscalls usam a ACL com as credenciais do dono, e as negações vão para o log de segurança;
+  - SIGSEGV, OOM e deadlock também são registrados no log.
+- **Etapa 4**: cada instrução é uma referência à memória virtual, então a execução provoca page faults, atualiza o LRU e faz swapping. Processos críticos acessam a área reservada por base/limite. Ao terminar, o processo devolve as molduras e o swap.
+- A política do escalonador (algoritmo, quantum, aging) é salva na imagem como a da memória; os processos, como a RAM, são voláteis.
+
 ---
 
 ## Estrutura do código
@@ -356,9 +463,14 @@ O relógio do sistema avança 1 ms por referência à memória. Ele é a base do
 main.py                     ponto de entrada (argumentos, abre/cria a imagem)
 simos/shell.py              shell interativo (sessão, comandos, ajuda, roteiros)
 simos/cli.py                parser de argumentos e leitura de senha
-simos/kernel.py             monta hardware + volume + E/S + FS + segurança + memória; processos; imagem da máquina
+simos/kernel.py             monta hardware + volume + E/S + FS + segurança + memória + CPU; imagem da máquina
 simos/clock.py              relógio do sistema (1 ms por referência à memória)
 simos/proc/process.py       PCB e tabela de processos
+simos/proc/thread.py        threads (TCB), syscalls agendadas, regiões críticas, histórico de estados
+simos/proc/sync.py          mutex com fila de espera e detecção de ciclo (deadlock)
+simos/proc/scheduler.py     escalonador: Prioridade + RR, preempção, aging, FCFS/SJF/SRTF/RR, métricas
+simos/proc/commands.py      comandos do escalonador no shell
+simos/proc/render.py        criação, passos, linha do tempo, Gantt, métricas e comparação
 simos/fs/layout.py          formato em disco: superbloco, i-nodes, bitmap, FAT, região de integridade
 simos/fs/integrity.py       registro oficial (SHA-256 por bloco), verificação na leitura e auto-correção
 simos/fs/filesystem.py      árvore, caminhos, CRUD, transações, montagem e compactação

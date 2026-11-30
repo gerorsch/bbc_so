@@ -101,7 +101,10 @@ class MemoryCommands:
         ref = opts.get("--process") or opts.get("--name") or opts.get("--pid") or (pos[0] if pos else None)
         if ref is None:
             raise UsageError(usage)
-        return self.kernel.procs.get(ref)
+        proc = self.kernel.procs.get(ref)
+        if proc.region is None and proc.space is None and proc.kind != KERNEL and not usage.startswith("terminate"):
+            raise ProcessError(f"{proc.label} já terminou ({proc.state}): não tem mais memória")
+        return proc
 
     def _own(self, proc, action: str) -> None:
         """Só o dono do processo ou o root (MODO_KERNEL) pode inspecioná-lo ou controlá-lo."""
@@ -116,9 +119,22 @@ class MemoryCommands:
 
     # ================================================================ processos
     def do_create_process(self, arg):
-        _, opts, pos = parse_args(arg, options={"--name", "--size", "--type", "--program"},
-                                  aliases={"-n": "--name", "-s": "--size", "-t": "--type", "-p": "--program"})
-        usage = "create_process --name N --size 10KB [--type normal|critical] [--program /caminho/executável]"
+        _, opts, pos = parse_args(
+            arg, options={"--name", "--size", "--type", "--program", "--burst", "--priority", "--syscall",
+                          "--threads", "--critical", "--arrival", "--refs"},
+            aliases={"-n": "--name", "-s": "--size", "-t": "--type", "-p": "--program", "-b": "--burst",
+                     "--mutex": "--critical"})
+        usage = ("create_process --name N [--burst 8ms --priority 1 --syscall \"read_disk at 3ms (duration: 4ms)\" "
+                 "--threads 2 --critical \"Mutex at 1ms for 2ms\"] [--size 10KB] [--type normal|critical] "
+                 "[--program /bin/x]")
+        burst = None
+        if "--burst" in opts:
+            from ..proc.commands import parse_ms
+            burst = parse_ms(opts["--burst"], "--burst")
+            if "--size" not in opts and "--program" not in opts:
+                opts["--size"] = "256KB" if KIND_ALIASES.get(opts.get("--type", "normal").lower()) == CRITICAL else "32KB"
+        elif any(k in opts for k in ("--priority", "--syscall", "--threads", "--critical", "--arrival", "--refs")):
+            raise UsageError("--priority, --syscall, --threads, --critical, --arrival e --refs exigem --burst")
         name = opts.get("--name") or (pos[0] if pos else None)
         if not name:
             raise UsageError(usage)
@@ -145,8 +161,20 @@ class MemoryCommands:
             if not content:
                 raise FSError(f"'{path}' está vazio: não há código para carregar")
             program = (node.id, path, len(content))
-        proc = self.kernel.spawn(name, kind, size, cred, program)
-        if proc.region is not None:
+        sched = {}
+        if burst is not None:
+            from ..proc.commands import parse_ms
+            sched = dict(burst=burst,
+                         priority=parse_int(opts["--priority"], "--priority") if "--priority" in opts else None,
+                         threads=parse_int(opts.get("--threads", "1"), "--threads"),
+                         syscalls=opts.get("--syscall"), criticals=opts.get("--critical"),
+                         arrival=parse_ms(opts.get("--arrival", "0"), "--arrival"),
+                         refs=parse_refs(opts["--refs"]) if "--refs" in opts else None)
+        proc = self.kernel.spawn(name, kind, size, cred, program, **sched)
+        if burst is not None:
+            from ..proc import render as proc_render
+            self.console.print(proc_render.render_created(proc, self.kernel))
+        elif proc.region is not None:
             self.console.print(mem_render.render_critical_created(proc, self.mm.fit))
         else:
             self.console.print(mem_render.render_paged_created(proc, self.mm))

@@ -1,0 +1,26 @@
+# Etapa 5 — Escalonamento combinado (Prioridade + Round-Robin) e métricas
+# Exemplo 5.4: o mesmo perfil do enunciado (PIDs 101, 102 e 103), todos chegando em t=0
+format --alloc indexed --block-size 4KB --blocks 64 --raid none --disk-type hdd -y
+io_trace off
+create_process --name Servico_Log --size 16KB
+create_process --name "App_Web" --burst 8ms --priority 1 --syscall "read_disk at 3ms (duration: 4ms)"
+create_process --name "App_Render" --burst 5ms --priority 2
+create_process --name "App_Batch" --burst 4ms --priority 1
+schedule --algorithm Priority_RR --quantum 2ms
+proc_info --process App_Web
+
+# A mesma carga com os outros algoritmos (FCFS, SJF, SRTF, RR, prioridade preemptiva e não preemptiva)
+sched_compare --quantum 2ms
+
+# Preempção por prioridade: um processo de prioridade 0 chega no meio da execução
+create_process --name Backup --burst 6ms --priority 3
+create_process --name Alarme --burst 2ms --priority 0 --arrival 3ms
+schedule --algorithm Priority_RR --quantum 4ms
+
+# Inanição e envelhecimento (aging): sem aging, o processo de prioridade 5 só roda no fim
+create_process --name Relatorio --burst 3ms --priority 5
+create_process --name Video1 --burst 6ms --priority 1
+create_process --name Video2 --burst 6ms --priority 1
+create_process --name Video3 --burst 6ms --priority 1
+schedule --algorithm Priority_RR --quantum 2ms --aging 2ms
+metrics

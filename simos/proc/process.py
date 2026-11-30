@@ -1,8 +1,8 @@
 """Bloco de controle de processo (PCB) e tabela de processos.
 
-Nesta etapa o PCB guarda a identificação, o dono (Etapa 3) e o descritor de
-memória: processos críticos têm uma região contígua na área reservada (registros
-base/limite); processos comuns têm um espaço de endereçamento paginado.
+O PCB guarda a identificação, o dono (Etapa 3), o descritor de memória (Etapa 4:
+região contígua na área reservada para os críticos, espaço paginado para os comuns)
+e, para os processos escalonáveis (Etapa 5), o burst, a prioridade e as threads.
 """
 
 from dataclasses import dataclass, field
@@ -35,6 +35,18 @@ class Process:
     region: object | None = None  # Region (área reservada) — crítico/núcleo
     space: object | None = None  # AddressSpace (paginado) — normal
     stats: dict = field(default_factory=lambda: {"refs": 0, "faults": 0})
+    # Escalonamento (Etapa 5): só processos criados com --burst entram na CPU
+    burst: int | None = None
+    priority: int | None = None
+    threads: list = field(default_factory=list)
+
+    @property
+    def schedulable(self) -> bool:
+        return self.burst is not None
+
+    @property
+    def finished(self) -> bool:
+        return self.state in ("CONCLUÍDO", "ENCERRADO")
 
     @property
     def paged(self) -> bool:
@@ -62,8 +74,10 @@ class ProcessTable:
             program: str | None = None, pid: int | None = None) -> Process:
         if not name or len(name) > MAX_NAME or any(c.isspace() for c in name):
             raise ProcessError(f"nome de processo inválido: '{name}' (sem espaços, até {MAX_NAME} caracteres)")
-        if any(p.name == name for p in self.procs.values()):
-            raise ProcessError(f"já existe um processo chamado '{name}'")
+        for old in [p for p in self.procs.values() if p.name == name]:
+            if not old.finished:
+                raise ProcessError(f"já existe um processo chamado '{name}'")
+            del self.procs[old.pid]  # o nome de um processo já concluído pode ser reutilizado
         if pid is None:
             pid, self.next_pid = self.next_pid, self.next_pid + 1
         proc = Process(pid, name, kind, uid, user, size, now, program)
