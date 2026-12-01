@@ -30,7 +30,7 @@ class SecurityCommands:
         if not name:
             if not self.interactive:
                 raise UsageError("login --user <nome> [--password <senha>]")
-            name = input("Usuário: ").strip()
+            name = self.ask_line("Usuário: ").strip()
         password = self.ask_secret("Senha: ", opts.get("--password"))
         acc = self.kernel.accounts
         if not acc.authenticate(name, password):

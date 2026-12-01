@@ -17,6 +17,21 @@ Simulador de sistema operacional modular, desenvolvido em etapas. Cada etapa usa
 | 4 | Memória: área reservada contígua + memória virtual paginada, page faults, swap, LRU/FIFO/Segunda Chance, fragmentação e compactação | ✅ |
 | 5 | Processos: ciclo de vida, threads, syscalls agendadas, mutex e deadlock, escalonador Prioridade + Round-Robin, métricas | ✅ |
 
+## Executar no navegador
+
+**https://gerorsch.github.io/bbc_so/**: o mesmo simulador, sem instalar nada.
+
+O código Python roda dentro do navegador via [Pyodide](https://pyodide.org) (CPython compilado para WebAssembly), num terminal [xterm.js](https://xtermjs.org). Os comandos são os mesmos do terminal (`help` lista todos), e o menu **Roteiro** executa qualquer demonstração das cinco etapas. Tab completa comandos e caminhos, e ↑/↓ percorrem o histórico. A imagem da máquina (discos, usuários e arquivos) fica salva no IndexedDB do navegador, então sobrevive ao recarregar a página; **Nova máquina** começa do zero. Na primeira visita, o carregamento do Pyodide leva alguns segundos.
+
+Para testar a versão web localmente:
+
+```bash
+python tools/build_web.py                # gera _site/ (página + simos.zip com o código e os roteiros)
+python -m http.server -d _site 8000      # abra http://localhost:8000
+```
+
+A cada push na `main`, o workflow `.github/workflows/pages.yml` roda os testes, monta `_site/` e publica no GitHub Pages.
+
 ## Arquitetura
 
 ```
@@ -461,6 +476,9 @@ Espera e bloqueio são calculados pelos instantes do histórico de estados, ent�
 
 ```
 main.py                     ponto de entrada (argumentos, abre/cria a imagem)
+webapp.py                   ponte para o navegador: saída ANSI para o xterm.js, perguntas sem bloquear
+web/                        página da versão web (xterm.js + Pyodide)
+tools/build_web.py          monta _site/ para o GitHub Pages
 simos/shell.py              shell interativo (sessão, comandos, ajuda, roteiros)
 simos/cli.py                parser de argumentos e leitura de senha
 simos/kernel.py             monta hardware + volume + E/S + FS + segurança + memória + CPU; imagem da máquina

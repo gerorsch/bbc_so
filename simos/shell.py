@@ -212,6 +212,10 @@ class Shell(SecurityCommands, MemoryCommands, ProcessCommands, cmd.Cmd):
             raise UsageError("em roteiros a senha deve ser informada com --password")
         return read_secret(prompt)
 
+    def ask_line(self, prompt: str) -> str:
+        """Pergunta interativa (confirmação, nome de usuário). A versão web redefine este método."""
+        return input(prompt)
+
     # ================================================================ ciclo de comando
     def onecmd(self, line: str) -> bool:
         self.last_error = None
@@ -708,7 +712,7 @@ class Shell(SecurityCommands, MemoryCommands, ProcessCommands, cmd.Cmd):
         new_kernel = Kernel.create(cfg, strategy, sched, root_password=root_password)
         fs = self.kernel.fs
         if self.interactive and "-y" not in flags and (fs is None or len(fs.inodes) > 1):
-            answer = input("Isso apagará todo o conteúdo dos discos. Confirmar? (s/N) ")
+            answer = self.ask_line("Isso apagará todo o conteúdo dos discos. Confirmar? (s/N) ")
             if answer.strip().lower() not in ("s", "sim", "y", "yes"):
                 self._ok("formatação cancelada")
                 return

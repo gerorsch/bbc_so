@@ -4,3 +4,4 @@ __pycache__/
 *.img.tmp
 .venv/
 venv/
+_site/

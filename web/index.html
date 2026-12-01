@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SimOS — Simulador de Sistema Operacional Modular</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="logo">SimOS</span>
+      <span class="subtitle">Simulador de Sistema Operacional Modular · UFRPE · Sistemas Operacionais</span>
+    </div>
+    <nav>
+      <label for="demo">Roteiro:</label>
+      <select id="demo" disabled>
+        <option value="">carregando…</option>
+      </select>
+      <button id="run-demo" disabled title="Executa o roteiro escolhido (ele formata a máquina)">▶ Executar</button>
+      <button id="help" disabled title="Lista todos os comandos">Comandos</button>
+      <button id="reset" disabled title="Apaga a máquina salva no navegador e cria uma nova">Nova máquina</button>
+      <a href="https://github.com/gerorsch/bbc_so" target="_blank" rel="noopener">GitHub</a>
+    </nav>
+  </header>
+  <main>
+    <div id="terminal"></div>
+  </main>
+  <footer>
+    <span id="status">Carregando o Python (Pyodide)…</span>
+    <span class="hint">Tab completa comandos e caminhos · ↑/↓ histórico · Ctrl+C cancela · Ctrl+L limpa · a máquina fica salva neste navegador</span>
+  </footer>
+  <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/pyodide/v0.29.3/full/pyodide.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

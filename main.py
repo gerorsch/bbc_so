@@ -64,6 +64,20 @@ def open_machine(args, console: Console) -> tuple[Kernel, str]:
     return kernel, path
 
 
+def print_banner(console: Console, kernel: Kernel, path: str, shell: Shell) -> None:
+    vol = kernel.volume
+    console.print(Text("SimOS — simulador de sistema operacional", style="bold cyan"))
+    fs_info = f"alocação {kernel.fs.allocator.label}" if kernel.fs else kernel.fs_error
+    console.print(Text(
+        f"imagem: {path} | {vol.describe()} | volume de {vol.num_blocks} blocos de {fmt_size(vol.block_size)} "
+        f"({fmt_size(vol.num_blocks * vol.block_size)}) | {fs_info} | digite 'help'", style="dim"))
+    for line in render_boot(kernel):
+        console.print(line)
+    if shell.session is not None:
+        console.print(Text("Console iniciado como root (MODO_KERNEL). Use 'login --user <nome>' para entrar "
+                           "como outro usuário.", style="dim"))
+
+
 def main() -> int:
     args = build_parser().parse_args()
     console = Console(highlight=False)
@@ -90,17 +104,7 @@ def main() -> int:
         pass
 
     shell = Shell(kernel, path, console)
-    vol = kernel.volume
-    console.print(Text("SimOS — simulador de sistema operacional", style="bold cyan"))
-    fs_info = f"alocação {kernel.fs.allocator.label}" if kernel.fs else kernel.fs_error
-    console.print(Text(
-        f"imagem: {path} | {vol.describe()} | volume de {vol.num_blocks} blocos de {fmt_size(vol.block_size)} "
-        f"({fmt_size(vol.num_blocks * vol.block_size)}) | {fs_info} | digite 'help'", style="dim"))
-    for line in render_boot(kernel):
-        console.print(line)
-    if shell.session is not None:
-        console.print(Text("Console iniciado como root (MODO_KERNEL). Use 'login --user <nome>' para entrar "
-                           "como outro usuário.", style="dim"))
+    print_banner(console, kernel, path, shell)
     while True:
         try:
             shell.cmdloop()
